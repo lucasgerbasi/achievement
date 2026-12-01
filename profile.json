@@ -1,0 +1,101 @@
+{
+  "lymalink_dir": "%APPDATA%/Lymalink",
+  "output_dir": "site",
+  "profile": {
+    "name": "Lugerp",
+    "title": "epicsauce",
+    "bio": "hello my name lugas",
+    "avatar": "https://avatars.akamai.steamstatic.com/e052bfc070a1a41e202630be4c8b5c10e19409b7_full.jpg",
+    "links": [
+      {
+        "label": "Steam",
+        "url": "https://steamcommunity.com/id/lugerp/"
+      }
+    ]
+  },
+  "theme": {
+    "background": "#0a0a0b",
+    "card": "#111113",
+    "text": "#f2f2f2",
+    "muted": "#8a8a90",
+    "accent": "#ffffff",
+    "wallpaper": "https://community.cloudflare.steamstatic.com/economy/image/a0b44yVZG6xneuQqGEgxNyzAxlmouy8Ipo0bUlJjRDfF9dQS1eD3AHU-t8xnioHyGdqSZpgsmMIM6FMEdwCWVqs-oVVmjk8HynPaaM29EfCQ8Gj6_NtVFaGKseP8iMG9_3ZVi8wmPIUZI4Hp-eqiA4os6Vg",
+    "wallpaper_dim": 65,
+    "page_opacity": 50,
+    "music": "",
+    "font": "system-ui, sans-serif",
+    "radius": 16,
+    "width": 1160
+  },
+  "stat_overrides": {},
+  "favorites": [
+    "294100",
+    "230410",
+    "238960",
+    "108600",
+    "custom:Minecraft"
+  ],
+  "currently_playing": {
+    "game": "4778330",
+    "note": ""
+  },
+  "showcase_achievements": [],
+  "custom_achievements": [],
+  "custom_games": [
+    {
+      "title": "Minecraft",
+      "hours": 0,
+      "source": "Standalone",
+      "cover": "https://cdn2.steamgriddb.com/thumb/1a22f0ef3aec25d1cb15d26895d13b88.jpg",
+      "completed": false,
+      "achievements": []
+    }
+  ],
+  "overrides": {
+    "294100": {
+      "cover": "https://cdn2.steamgriddb.com/thumb/025482093f50e113ff4a3e6ab33c7e54.jpg"
+    }
+  },
+  "setup": {
+    "photo": "https://pbs.twimg.com/media/HKiyfL7a8AA8z8r?format=jpg&name=large",
+    "items": []
+  },
+  "widgets": [
+    {
+      "type": "gallery",
+      "title": "Favorite Characters",
+      "items": [
+        {
+          "image": "https://cdnb.artstation.com/p/assets/images/images/090/043/255/large/igor-sid-malenia.jpg?1752713678",
+          "caption": "Malenia, Blade of Miquella",
+          "crown": true
+        },
+        {
+          "image": "",
+          "caption": ""
+        }
+      ],
+      "id": "w0"
+    }
+  ],
+  "reviews": [],
+  "lists": [],
+  "layout": {
+    "main": [
+      "favorites",
+      "w0",
+      "trophies",
+      "bio",
+      "recent",
+      "reviews"
+    ],
+    "side": [
+      "playing",
+      "setup_list",
+      "year",
+      "setup_photo"
+    ],
+    "hidden": []
+  },
+  "db_mapping": {}
+}

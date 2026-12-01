@@ -1,0 +1,1481 @@
+#!/usr/bin/env python3
+"""
+Shrine - personal gamer profile generator. Python 3.8+, standard library only.
+
+  python shrine.py init       create profile.json (edit it by hand or in the app)
+  python shrine.py inspect    show what's inside lymalink_database + asset folders
+  python shrine.py games      list games with the keys you use in profile.json
+  python shrine.py build      generate the static site into output_dir
+  python shrine.py serve      build + open studio/preview at http://localhost:8000
+  python shrine.py export     build ONE self-contained shrine_export.html (images embedded)
+  python shrine.py publish    build, then git add/commit/push in output_dir (your Pages repo)
+"""
+import base64, functools, hashlib, html, http.server, json, mimetypes, os, re
+import shutil, sqlite3, subprocess, sys, tempfile
+from collections import Counter
+from datetime import datetime
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CONFIG = HERE / "profile.json"
+IMG_EXT = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg"}
+VIDEO_EXT = {".webm", ".mp4", ".ogv", ".mov", ".m4v"}
+esc = html.escape
+
+DEFAULT = {
+    "lymalink_dir": "%APPDATA%/Lymalink",
+    "output_dir": "site",
+    "profile": {"name": "Your Name", "title": "Gamer", "bio": "", "avatar": "", "links": []},
+    "theme": {"background": "#0a0a0b", "card": "#111113", "text": "#f2f2f2", "muted": "#8a8a90", "accent": "#ffffff",
+              "wallpaper": "", "wallpaper_dim": 65, "page_opacity": 0, "music": "",
+              "font": "system-ui, -apple-system, 'Segoe UI', sans-serif", "radius": 4, "width": 1160},
+    "stat_overrides": {},
+    "favorites": [],
+    "currently_playing": {"game": "", "note": ""},
+    "showcase_achievements": [],
+    "custom_achievements": [],
+    "custom_games": [],
+    "overrides": {},
+    "setup": {"photo": "", "items": []},
+    "widgets": [],
+    "reviews": [],
+    "lists": [],
+    "layout": {"main": [], "side": [], "hidden": []},
+    "db_mapping": {},
+}
+
+
+def is_video_path(p):
+    if not p:
+        return False
+    s = str(p).strip().lower()
+    if s.startswith("data:"):
+        return s.startswith("data:video/")
+    if s.startswith(("http://", "https://")):
+        s = s.split("?")[0].split("#")[0]
+    return Path(s).suffix in VIDEO_EXT
+
+
+def merge(base, new):
+    out = dict(base)
+    for k, v in new.items():
+        out[k] = merge(base[k], v) if isinstance(v, dict) and isinstance(base.get(k), dict) else v
+    return out
+
+
+def load_cfg():
+    if not CONFIG.exists():
+        init()
+    return merge(DEFAULT, json.loads(CONFIG.read_text(encoding="utf-8")))
+
+
+def save_cfg(new_cfg):
+    merged = merge(DEFAULT, new_cfg)
+    CONFIG.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+    return merged
+
+
+def init():
+    if CONFIG.exists():
+        print("profile.json already exists, leaving it alone.")
+        return
+    CONFIG.write_text(json.dumps(DEFAULT, indent=2), encoding="utf-8")
+    print(f"Created {CONFIG}. Edit it, then run: python shrine.py serve")
+
+
+def lyma_dir(cfg):
+    return Path(os.path.expandvars(cfg["lymalink_dir"]))
+
+
+def pick(cols, names):
+    low = {c.lower(): c for c in cols}
+    return next((low[n] for n in names if n in low), None)
+
+
+def norm_key(s):
+    return re.sub(r"[^a-z0-9]+", "", str(s or "").lower())
+
+
+def open_db(cfg):
+    d = lyma_dir(cfg)
+    found = [p for p in d.rglob("lymalink_database*") if not p.name.endswith(("-wal", "-shm", "-journal"))]
+    if not found:
+        sys.exit(f"No lymalink_database found under {d}. Set lymalink_dir in profile.json.")
+    src, tmp = found[0], Path(tempfile.mkdtemp())
+    for suf in ("", "-wal", "-shm"):
+        s = Path(str(src) + suf)
+        if s.exists():
+            shutil.copy2(s, tmp / s.name)
+    con = sqlite3.connect(str(tmp / src.name))
+    con.row_factory = sqlite3.Row
+    return con
+
+
+def schema(con):
+    out = {}
+    for (t,) in con.execute("select name from sqlite_master where type='table' and name not like 'sqlite_%'"):
+        out[t] = [r[1] for r in con.execute(f'pragma table_info("{t}")')]
+    return out
+
+
+def truthy(v):
+    return v is not None and str(v).strip().lower() not in ("", "0", "false", "none", "null")
+
+
+def ts(v):
+    if not truthy(v):
+        return 0
+    try:
+        f = float(v)
+        if f <= 0:
+            return 0
+        return f / 1000 if f > 1e11 else f
+    except (TypeError, ValueError):
+        try:
+            return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return 0
+
+
+def fmt_date(v):
+    t = ts(v)
+    if t <= 0:
+        return ""
+    try:
+        return datetime.fromtimestamp(t).strftime("%b %d, %Y")
+    except Exception:
+        return ""
+
+
+def parse_num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+GRAY_MARK = ("_gray", "-gray", "_grey", "-grey", "gray", "grey", "_locked", "-locked", "locked", "_bw")
+
+
+def strip_gray(stem):
+    s = stem.lower()
+    for m in GRAY_MARK:
+        if m in s:
+            return s.replace(m, "").strip("_-")
+    return s
+
+
+def resolve_icon(raw_icon, ach_id, ach_name, icon_files, game_base):
+    def fix(p):
+        stem = Path(p).stem
+        if strip_gray(stem) != stem.lower():
+            col = icon_files["exact"].get(strip_gray(stem))
+            if col:
+                return str(col)
+        return str(p)
+
+    if raw_icon:
+        s = str(raw_icon).strip()
+        if s.startswith(("http://", "https://", "data:")):
+            return s
+        p = Path(s)
+        if p.is_file():
+            return fix(p)
+        if game_base and (game_base / s).is_file():
+            return fix(game_base / s)
+    cands = [(str(c).lower(), norm_key(c)) for c in (Path(raw_icon).stem if raw_icon else "", ach_id, ach_name) if c]
+    for low_c, _ in cands:
+        if low_c in icon_files["exact"]:
+            return fix(icon_files["exact"][low_c])
+    for _, norm_c in cands:
+        if norm_c and norm_c in icon_files["norm"]:
+            return fix(icon_files["norm"][norm_c])
+    for _, norm_c in cands:
+        if norm_c and len(norm_c) >= 3:
+            for stem_norm, path in icon_files["norm"].items():
+                if stem_norm.startswith(norm_c) or norm_c.startswith(stem_norm):
+                    return fix(path)
+    return ""
+
+
+def load_games(cfg):
+    con, m, d = open_db(cfg), cfg["db_mapping"], lyma_dir(cfg)
+    T = schema(con)
+    game_tables = [m["games_table"]] if m.get("games_table") else [
+        t for t in T if "game" in t.lower() and "achiev" not in t.lower()
+    ]
+    ach_tables = [m["achievements_table"]] if m.get("achievements_table") else [
+        t for t in T if "achiev" in t.lower()
+    ]
+    if not game_tables:
+        sys.exit("Couldn't find any games table. Run `python shrine.py inspect` and set db_mapping.")
+
+    games = {}
+    for gt in game_tables:
+        gc = T[gt]
+        col = lambda k, names: m.get(k) or pick(gc, names)
+        c_id = col("game_id", ["id", "appid", "app_id", "steam_appid", "steamid"])
+        c_title = col("game_title", ["game_name", "name", "title"])
+        c_time = col("game_playtime", ["total_seconds_played", "playtime_forever", "playtime",
+                                       "play_time", "playtime_minutes", "minutes_played", "hours"])
+        c_src = col("game_source", ["emulator_type", "source", "platform", "type", "store"])
+        c_last = col("game_last_played", ["last_played_date", "last_played", "rtime_last_played",
+                                          "last_played_at", "lastplayed"])
+        default_src = "Emulator" if "emu" in gt.lower() else "Steam"
+
+        for r in con.execute(f'select * from "{gt}"'):
+            r = dict(r)
+            gid = r.get(c_id) if c_id else None
+            if not truthy(gid) and not truthy(r.get(c_title)):
+                continue
+            title = str(r.get(c_title) or gid)
+            raw_time = parse_num(r.get(c_time))
+            if m.get("playtime_unit") == "hours":
+                hours = raw_time
+            elif m.get("playtime_unit") == "minutes":
+                hours = raw_time / 60.0
+            elif c_time and "second" in c_time.lower():
+                hours = raw_time / 3600.0
+            else:
+                hours = raw_time / 60.0
+
+            key = str(gid if truthy(gid) else title)
+            raw_src = str(r.get(c_src) or "").strip()
+            src_label = raw_src if truthy(raw_src) else default_src
+            last_val = r.get(c_last) if truthy(r.get(c_last)) else None
+
+            if key not in games:
+                games[key] = {
+                    "key": key,
+                    "appid": gid,
+                    "title": title,
+                    "source": src_label,
+                    "hours": round(hours, 1),
+                    "last": last_val,
+                    "ach": [],
+                    "cover": "",
+                }
+            else:
+                if hours > games[key]["hours"]:
+                    games[key]["hours"] = round(hours, 1)
+                if ts(last_val) > ts(games[key]["last"]):
+                    games[key]["last"] = last_val
+
+    raw_ach_by_game = {k: [] for k in games}
+    for at in ach_tables:
+        ac = T[at]
+        a = lambda k, names: m.get(k) or pick(ac, names)
+        a_game = a("ach_game_id", ["id", "appid", "app_id", "game_id", "gameid"])
+        a_name = a("ach_name", ["achievement_name", "display_name", "displayname", "name", "title"])
+        a_key = a("ach_key", ["achievement_key", "api_name", "apiname", "achievement_id", "key", "id", "name"])
+        a_desc = a("ach_desc", ["achievement_description", "description", "desc"])
+        a_un = a("ach_unlocked", ["unlocked", "achieved", "is_unlocked", "earned"])
+        a_time = a("ach_time", ["date_unlocked", "unlock_time", "unlocktime", "unlocked_at", "achieved_at"])
+        a_icon = m.get("ach_icon") or next((c for c in ac if "icon" in c.lower() and not any(k in c.lower() for k in ("gray", "grey", "lock", "bw"))), None) or pick(ac, ["icon_path", "icon_name", "image"])
+
+        for r in con.execute(f'select * from "{at}"'):
+            r = dict(r)
+            gkey = str(r.get(a_game)) if a_game else ""
+            if gkey not in raw_ach_by_game:
+                continue
+            unlock_ts = r.get(a_time) if a_time and truthy(r.get(a_time)) and ts(r.get(a_time)) > 0 else None
+            un = truthy(r.get(a_un)) if a_un else (unlock_ts is not None)
+            raw_ach_by_game[gkey].append({
+                "name": str(r.get(a_name) or r.get(a_key) or "?"),
+                "desc": str(r.get(a_desc) or ""),
+                "unlocked": un,
+                "time": unlock_ts if un else None,
+                "icon": str(r.get(a_icon) or ""),
+                "id": str(r.get(a_key) or ""),
+            })
+
+    for g in games.values():
+        game_base = None
+        icon_files = {"exact": {}, "norm": {}}
+        for src in ("Steam", "Emulator"):
+            base = d / src / str(g["appid"])
+            if not base.is_dir():
+                continue
+            if game_base is None:
+                game_base = base
+            covers_dir = base / "covers"
+            if covers_dir.is_dir():
+                covers = sorted(p for p in covers_dir.rglob("*") if p.is_file() and p.suffix.lower() in IMG_EXT)
+                if covers and not g["cover"]:
+                    g["cover"] = str(covers[0])
+            icons_dir = base / "icons"
+            if icons_dir.is_dir():
+                for p in sorted(icons_dir.rglob("*")):
+                    if p.is_file() and p.suffix.lower() in IMG_EXT:
+                        icon_files["exact"].setdefault(p.stem.lower(), p)
+                        nk = norm_key(p.stem)
+                        if nk:
+                            icon_files["norm"].setdefault(nk, p)
+
+        for x in raw_ach_by_game.get(g["key"], []):
+            x["icon_path"] = resolve_icon(x["icon"], x["id"], x["name"], icon_files, game_base)
+            g["ach"].append(x)
+
+    return games
+
+
+def finalize(cfg, games):
+    for k, v in cfg["custom_games"] and [(f"custom:{c['title']}", c) for c in cfg["custom_games"]] or []:
+        games[k] = {
+            "key": k,
+            "appid": None,
+            "title": v["title"],
+            "source": v.get("source", ""),
+            "hours": v.get("hours", 0),
+            "last": None,
+            "cover": v.get("cover", ""),
+            "ach": [{
+                "name": a["name"],
+                "desc": a.get("desc", ""),
+                "unlocked": True,
+                "time": None,
+                "icon_path": a.get("icon", ""),
+            } for a in v.get("achievements", [])],
+            "done": v.get("completed", False),
+        }
+    for k, g in games.items():
+        o = cfg["overrides"].get(k) or cfg["overrides"].get(g["title"]) or {}
+        g.update({f: o[f] for f in ("title", "hours", "source", "cover") if f in o})
+        g["tot"] = len(g["ach"])
+        g["un"] = sum(1 for x in g["ach"] if x["unlocked"])
+        g["done"] = o.get("completed", g.get("done", g["tot"] > 0 and g["un"] == g["tot"]))
+    return games
+
+
+def find(games, ref):
+    ref = str(ref).strip().lower()
+    clean = ref[7:] if ref.startswith("custom:") else ref
+    return next((g for k, g in games.items()
+                 if k.lower() == ref or g["title"].lower() == ref or g["title"].lower() == clean), None)
+
+
+# ---------- rendering ----------
+CSS = """
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+[hidden]{display:none!important}
+body{margin:0;color:var(--text);font-family:var(--font);line-height:1.45;font-size:12px;-webkit-font-smoothing:antialiased;background:var(--bg)}
+body.wp{background-image:var(--wp-ov,linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7))),var(--wp);background-size:cover;background-attachment:fixed;background-position:center}
+body.wpv{background:transparent}
+body.wpv .page{background:var(--page-bg,transparent)}
+body.wp .page{background:var(--page-bg,var(--bg))}
+.wpbg{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none;background:#000}
+.wpbg video,.wpbg img{position:absolute;top:50%;left:50%;min-width:100%;min-height:100%;width:auto;height:auto;
+  transform:translate(-50%,-50%);object-fit:cover;display:block}
+.wpbg-ov{position:absolute;inset:0;background:var(--wp-ov,linear-gradient(rgba(0,0,0,.55),rgba(0,0,0,.85)))}
+a{color:inherit;text-decoration:none}
+button{font:inherit;color:inherit;cursor:pointer}
+.page{max-width:var(--w);margin:0 auto;padding:62px 36px 100px;background:var(--bg);min-height:100vh}
+h1,h2,h3{margin:0}
+h2{font-size:12px;font-weight:700;margin:0 0 14px;letter-spacing:.01em}
+.muted{color:var(--muted);font-size:11px}
+@keyframes fade{from{opacity:0}}
+@keyframes up{from{opacity:0;transform:translateY(14px) scale(.97)}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes glow{0%,100%{filter:drop-shadow(0 0 2px rgba(255,255,255,.35))}50%{filter:drop-shadow(0 0 8px rgba(255,255,255,.95))}}
+@keyframes ring{0%,100%{box-shadow:0 0 10px rgba(255,255,255,.1)}50%{box-shadow:0 0 24px rgba(255,255,255,.3)}}
+@keyframes fill{from{transform:scaleX(0)}}
+@keyframes ul{from{transform:scaleX(0)}}
+@keyframes flash{0%,100%{background:transparent}50%{background:rgba(124,156,255,.15)}}
+.js .rv-on:not(.in){opacity:0;transform:translateY(14px)}
+.rv-on{transition:opacity .7s ease,transform .7s cubic-bezier(.2,.7,.2,1)}
+.panel{animation:fade .4s ease}
+.hd{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.who{display:flex;align-items:center;gap:16px;min-width:0}
+.avw{position:relative;flex:none;margin:4px}
+.avw::before{content:"";position:absolute;inset:-3px;border-radius:50%;background:conic-gradient(rgba(255,255,255,.55),rgba(255,255,255,.08) 50%,rgba(255,255,255,.55));
+animation:spin 8s linear infinite;-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 2px),#000 calc(100% - 1px));mask:radial-gradient(farthest-side,transparent calc(100% - 2px),#000 calc(100% - 1px))}
+.av{width:80px;height:80px;border-radius:50%;object-fit:cover;background:#000;display:block}
+.av.ph-av{display:flex;align-items:center;justify-content:center;font-size:1.8rem;font-weight:800}
+h1{font-size:20px;font-weight:700;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
+.badge{font-size:9.5px;font-weight:600;padding:2px 8px;border-radius:3px;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border:1px solid color-mix(in srgb,var(--accent) 28%,transparent)}
+.links{display:flex;gap:12px;flex-wrap:wrap;color:var(--muted);margin-top:7px;font-size:11px}
+.links a:hover{color:var(--text)}
+.hs{display:flex}
+.hs div{padding:0 16px;text-align:center;border-left:1px solid var(--line)}.hs div:first-child{border:0}.hs div:last-child{padding-right:0}
+.hs b,.ov3 b{display:block;font-size:17px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.2}
+.hs span,.ov3 span{font-size:10px;color:var(--muted)}
+.tabs{display:flex;justify-content:center;border:1px solid var(--line);height:34px;margin-top:24px;overflow-x:auto;scrollbar-width:none}
+.tabs::-webkit-scrollbar{display:none}
+.tabs button{background:none;border:0;padding:0 13px;color:var(--muted);font-weight:500;font-size:11.5px;position:relative;transition:color .2s;white-space:nowrap;flex:none}
+.tabs button:hover,.tabs button.on{color:var(--text)}
+.tabs button.on::after{content:"";position:absolute;left:9px;right:9px;bottom:-1px;height:2px;background:var(--text);animation:ul .3s ease}
+.tabs sup{font-size:8.5px;margin-left:3px;color:var(--muted)}
+.two{display:grid;grid-template-columns:minmax(0,1fr) 200px;gap:50px;margin-top:24px;align-items:start}.two.one{grid-template-columns:1fr}
+section{margin-bottom:26px}
+.prose{white-space:pre-wrap;word-break:break-word;color:#cfcfd4;font-size:12px}.prose a{text-decoration:underline}
+.g5,.g6{display:grid;gap:12px}
+.g5{grid-template-columns:repeat(5,minmax(0,1fr))}.g6{grid-template-columns:repeat(6,minmax(0,1fr));gap:18px 12px}
+.sb .g5{grid-template-columns:repeat(2,minmax(0,1fr))}
+.g5.pt{padding-top:10px}
+.gw{position:relative;min-width:0;animation:up .6s cubic-bezier(.2,.7,.2,1) both}
+.g5 .gw:nth-child(2){animation-delay:.07s}.g5 .gw:nth-child(3){animation-delay:.14s}.g5 .gw:nth-child(4){animation-delay:.21s}
+.g5 .gw:nth-child(5){animation-delay:.28s}.g6 .gw:nth-child(n+7){animation-delay:.3s}
+.gc{position:relative;aspect-ratio:3/4;background:#000;border:1px solid color-mix(in srgb,var(--text) 16%,transparent);border-radius:var(--r);overflow:hidden;
+transition:transform .3s cubic-bezier(.2,.7,.2,1),box-shadow .3s,border-color .3s}
+.gc.sq{aspect-ratio:1}
+.gc img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .6s cubic-bezier(.2,.7,.2,1)}
+.gc::after{content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(115deg,transparent 35%,rgba(255,255,255,.18) 50%,transparent 65%);transform:translateX(-130%);transition:transform .8s}
+.gw:hover .gc{transform:translateY(-6px) scale(1.03);box-shadow:0 18px 40px rgba(0,0,0,.75);border-color:rgba(255,255,255,.5);z-index:3}
+.gw:hover .gc img{transform:scale(1.06)}.gw:hover .gc::after{transform:translateX(130%)}
+.gc.crown{border:2px solid var(--text);margin:-2px;animation:ring 3s ease-in-out infinite}
+.crown-ic{position:absolute;top:-18px;left:50%;transform:translateX(-50%);width:17px;height:17px;fill:var(--text);
+z-index:5;animation:glow 2.8s ease-in-out infinite;transition:transform .3s cubic-bezier(.2,.7,.2,1);pointer-events:none}
+.gw:hover .crown-ic{transform:translateX(-50%) translateY(-3px) scale(1.15)}
+.ph{width:100%;height:100%;display:flex;align-items:center;justify-content:center;text-align:center;padding:10px;color:#8a8a90;font-weight:600;background:linear-gradient(160deg,#16161a,#08080a)}
+.ov,.cap{position:absolute;left:0;right:0;bottom:0;padding:28px 8px 7px;background:linear-gradient(transparent,rgba(0,0,0,.92));z-index:2;opacity:0;transform:translateY(8px);transition:opacity .25s,transform .25s;color:#fff}
+.ov{display:flex;justify-content:space-between;gap:6px;font-size:10.5px;font-weight:600}.ov span{display:flex;align-items:center;gap:4px}
+.gw:hover .ov,.gw:hover .cap{opacity:1;transform:none}
+.cap b{display:block;font-size:12px}.cap span{font-size:10.5px;color:#c4c4ca}
+.ic{width:11px;height:11px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;vertical-align:-2px}
+.ok{color:var(--good)}
+.edit{position:absolute;top:6px;right:6px;z-index:6;width:24px;height:24px;border-radius:50%;border:0;background:#fff;color:#000;opacity:0;transition:opacity .2s}
+.gw:hover .edit{opacity:1}
+.dt{text-align:center;color:var(--muted);font-size:10.5px;padding-top:6px}
+.nm{padding-top:7px;font-size:11.5px;font-weight:600;line-height:1.25}
+
+.car{position:relative}
+.tps{overflow:hidden;padding:8px 0 6px}
+.tps-track{display:flex;width:max-content;will-change:transform}
+.tp{flex:none;width:54px;height:54px;margin-right:6px;border:1px solid color-mix(in srgb,var(--text) 16%,transparent);border-radius:5px;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;color:var(--muted);position:relative;
+transition:transform .25s cubic-bezier(.2,.7,.2,1),box-shadow .25s,border-color .25s}
+.tp:hover{transform:translateY(-4px) scale(1.12);box-shadow:0 10px 24px rgba(0,0,0,.7);border-color:rgba(255,255,255,.55);z-index:3}
+.tp img{width:100%;height:100%;object-fit:cover;pointer-events:none;-webkit-user-drag:none}
+.tt{position:fixed;top:0;left:0;background:#000;color:#fff;padding:6px 10px;border-radius:6px;font-size:11px;pointer-events:none;opacity:0;transition:opacity .12s;white-space:nowrap;border:1px solid rgba(255,255,255,.22);z-index:9999;box-shadow:0 8px 24px rgba(0,0,0,.55);max-width:280px}
+.tt.on{opacity:1}
+.tt b{display:block;font-weight:700;font-size:11.5px;color:#fff;overflow:hidden;text-overflow:ellipsis}
+.tt-g{color:#8a8a90;font-size:10px;margin-top:2px;overflow:hidden;text-overflow:ellipsis}
+
+.achs{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px;margin-top:24px}
+.a{display:flex;gap:11px;align-items:center;padding:9px;border:1px solid var(--line);border-radius:6px;transition:transform .2s,background .2s,border-color .2s;animation:up .5s both}
+.a:hover{transform:translateY(-3px);background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.3)}
+.a img,.a .ai{width:48px;height:48px;border-radius:4px;object-fit:cover;flex:none;background:#000;display:flex;align-items:center;justify-content:center}
+.a b{display:block;line-height:1.25}
+.tools{display:flex;gap:10px;margin:24px 0 18px}
+.tools input{flex:1}
+.setimg{width:100%;border:1px solid var(--line);border-radius:var(--r);display:block}
+.rv{display:flex;gap:14px;padding:14px 0;border-top:1px solid var(--line)}
+.rv img{width:72px;height:96px;object-fit:cover;flex:none}
+.stars{letter-spacing:2px}.rv h4{margin:4px 0;font-size:13px}
+.sb{padding:20px 0;border-bottom:1px solid var(--line)}.sb:first-child{padding-top:0}.sb h3{font-size:12px;font-weight:700;margin-bottom:13px}
+.ov3{display:flex;margin-bottom:13px}.ov3 div{flex:1;text-align:center;border-left:1px solid var(--line)}.ov3 div:first-child{border:0}.ov3 b{font-size:15px}
+.sbtn{display:block;width:100%;border:1px solid var(--line);background:none;padding:7px;font-size:10.5px;transition:background .2s}.sbtn:hover{background:rgba(255,255,255,.06)}
+.cp{display:flex;gap:10px;align-items:center}.cp img{width:42px;height:56px;object-fit:cover;flex:none}
+.cp b{font-size:12px;display:block;line-height:1.25}
+.bar{height:2px;background:var(--line);margin-top:13px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--text);transform-origin:left;animation:fill 1.4s cubic-bezier(.2,.7,.2,1) both .3s}
+.su{padding:9px 0;border-bottom:1px solid var(--line)}.su:last-child{border:0}.su b{display:block;font-size:12px}
+audio{position:fixed;bottom:14px;left:14px;max-width:300px;z-index:40}
+.upl{display:flex;gap:6px}.upl input{flex:1;min-width:0}.upl .btn{white-space:nowrap}
+.lrow{display:flex;gap:6px;align-items:center;justify-content:space-between;background:#161924;border:1px solid rgba(255,255,255,.09);border-radius:8px;padding:6px 8px;min-width:0}
+.lrow select{flex:1;min-width:0}.acts{display:flex;gap:4px;flex:none}.acts .btn{padding:4px 8px}
+.studio-drawer input:not([type=checkbox]):not([type=file]),.studio-drawer select,.studio-drawer textarea{background:#181b26;color:#f3f5fa;border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:7px 9px;font:inherit;font-size:12.5px}
+.studio-drawer .btn{cursor:pointer}
+#customGamesSection.flash{animation:flash 1.4s ease}
+
+.kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:14px;margin-top:24px}
+.kpi{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px 12px;text-align:center}
+.kpi b{display:block;font-size:20px;font-weight:800;font-variant-numeric:tabular-nums;line-height:1.2}
+.kpi span{font-size:10px;color:var(--muted);text-transform:uppercase;letter-spacing:.05em}
+.stats-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;margin-top:16px}
+.stat-card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px}
+.stat-card h3{font-size:10.5px;font-weight:700;margin-bottom:14px;color:var(--muted);text-transform:uppercase;letter-spacing:.06em}
+.hbar{margin-bottom:10px}.hbar:last-child{margin-bottom:0}
+.hbar-label{display:flex;justify-content:space-between;font-size:11px;margin-bottom:5px;gap:12px}
+.hbar-label span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hbar-track{height:6px;background:var(--line);border-radius:3px;overflow:hidden}
+.hbar-track i{display:block;height:100%;background:var(--text);border-radius:3px;transform-origin:left;animation:fill 1s cubic-bezier(.2,.7,.2,1) both}
+@media(max-width:700px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+
+.tier-list{display:flex;flex-direction:column;gap:6px;margin-top:8px}
+.tier-row{display:flex;align-items:stretch;background:var(--card);border:1px solid var(--line);border-radius:var(--r);overflow:hidden}
+.tier-label{display:flex;align-items:center;justify-content:center;min-width:64px;padding:0 12px;font-weight:800;font-size:15px;letter-spacing:.02em;
+  background:var(--tier-c);color:#0a0a0b;border-right:1px solid var(--line);text-shadow:0 1px 0 rgba(255,255,255,.25)}
+.tier-items{display:flex;flex-wrap:wrap;gap:6px;padding:8px;flex:1;min-height:64px;align-items:center}
+.tier-tile{width:48px;height:48px;border-radius:4px;overflow:hidden;background:#000;border:1px solid var(--line);
+  transition:transform .2s cubic-bezier(.2,.7,.2,1),box-shadow .2s,border-color .2s}
+.tier-tile:hover{transform:translateY(-3px) scale(1.1);box-shadow:0 8px 20px rgba(0,0,0,.6);border-color:rgba(255,255,255,.55);z-index:2;position:relative}
+.tier-tile img{width:100%;height:100%;object-fit:cover;display:block}
+.rank-grid{gap:14px}
+.rank-item{position:relative}
+.rank-num{position:absolute;top:-8px;left:-8px;z-index:5;width:26px;height:26px;border-radius:50%;
+  background:var(--text);color:var(--bg);display:flex;align-items:center;justify-content:center;
+  font-weight:800;font-size:11px;border:2px solid var(--bg);font-variant-numeric:tabular-nums}
+
+::-webkit-scrollbar{width:10px;height:10px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:color-mix(in srgb,var(--text) 20%,transparent);border-radius:5px;border:2px solid transparent;background-clip:padding-box}
+::-webkit-scrollbar-thumb:hover{background:color-mix(in srgb,var(--text) 38%,transparent);background-clip:padding-box}
+::-webkit-scrollbar-corner{background:transparent}
+html{scrollbar-color:color-mix(in srgb,var(--text) 20%,transparent) transparent;scrollbar-width:thin}
+
+.page input:not([type=file]):not([type=checkbox]):not([type=radio]):not([type=range]),
+.page textarea{background:rgba(255,255,255,.04);border:1px solid var(--line);border-radius:var(--r);color:var(--text);padding:7px 11px;font:inherit;font-size:12px;transition:border-color .15s,background .15s;min-width:0;box-sizing:border-box}
+.page input:not([type=file]):not([type=checkbox]):not([type=radio]):not([type=range]):focus,
+.page textarea:focus{outline:0;border-color:color-mix(in srgb,var(--text) 55%,transparent);background:rgba(255,255,255,.06)}
+.page input::placeholder,.page textarea::placeholder{color:var(--muted)}
+.page input[type=checkbox]{appearance:none;-webkit-appearance:none;width:14px;height:14px;border:1px solid var(--line);border-radius:3px;background:var(--card);cursor:pointer;position:relative;vertical-align:-2px;transition:background .15s,border-color .15s}
+.page input[type=checkbox]:hover{border-color:color-mix(in srgb,var(--text) 40%,transparent)}
+.page input[type=checkbox]:checked{background:var(--text);border-color:var(--text)}
+.page input[type=checkbox]:checked::after{content:"";position:absolute;left:3px;top:0;width:4px;height:8px;border:solid var(--bg);border-width:0 2px 2px 0;transform:rotate(45deg)}
+
+.csel{position:relative;display:inline-block;min-width:140px;vertical-align:middle}
+.csel-btn{display:block;width:100%;background:var(--card);border:1px solid var(--line);color:var(--text);
+  padding:7px 30px 7px 11px;border-radius:var(--r);text-align:left;font:inherit;font-size:11.5px;cursor:pointer;position:relative;transition:border-color .15s;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.csel-btn:hover{border-color:color-mix(in srgb,var(--text) 32%,transparent)}
+.csel.open .csel-btn{border-color:color-mix(in srgb,var(--text) 55%,transparent)}
+.csel-btn::after{content:"";position:absolute;right:12px;top:50%;width:6px;height:6px;
+  border-right:1.5px solid var(--muted);border-bottom:1.5px solid var(--muted);
+  transform:translateY(-70%) rotate(45deg);transition:transform .2s}
+.csel.open .csel-btn::after{transform:translateY(-20%) rotate(-135deg)}
+.csel-pop{position:absolute;top:calc(100% + 6px);left:0;right:0;background:var(--card);
+  border:1px solid var(--line);border-radius:var(--r);padding:5px;z-index:30;
+  box-shadow:0 16px 40px rgba(0,0,0,.6);display:none;animation:fade .15s ease;
+  max-height:320px;overflow-y:auto}
+.csel.open .csel-pop{display:block}
+.csel-opt{padding:7px 10px;border-radius:calc(var(--r) - 1px);cursor:pointer;font-size:11.5px;color:var(--muted);transition:background .12s,color .12s;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.csel-opt:hover{background:rgba(255,255,255,.08);color:var(--text)}
+.csel-opt.sel{color:var(--text);font-weight:600}
+
+.studio-drawer select{appearance:none;-webkit-appearance:none;
+  background-image:url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='10' height='6' viewBox='0 0 10 6'><path fill='%238c93a6' d='M0 0l5 6 5-6z'/></svg>");
+  background-repeat:no-repeat;background-position:right 9px center;padding-right:26px}
+.studio-drawer input[type=checkbox]{accent-color:#7c9cff}
+.studio-body::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border:2px solid transparent;background-clip:padding-box}
+.studio-body::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.3);background-clip:padding-box}
+
+@media(max-width:900px){.two{grid-template-columns:1fr;gap:20px}.g5{grid-template-columns:repeat(3,minmax(0,1fr))}.g6{grid-template-columns:repeat(3,minmax(0,1fr))}.hs{width:100%}}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.js .rv-on:not(.in){opacity:1!important;transform:none!important}}
+
+.studio-btn{position:fixed;right:18px;bottom:18px;z-index:60;background:var(--accent);color:#090a0f;
+border:0;border-radius:999px;padding:11px 18px;font-weight:800;font-size:.86rem;cursor:pointer;
+box-shadow:0 10px 28px rgba(0,0,0,.55)}
+.studio-btn:hover{filter:brightness(1.06)}
+.studio-drawer{position:fixed;top:0;right:0;bottom:0;width:min(560px,100vw);z-index:70;
+background:#10121a;color:#f3f5fa;border-left:1px solid rgba(255,255,255,.12);
+box-shadow:-16px 0 40px rgba(0,0,0,.65);display:none;flex-direction:column}
+.studio-drawer.open{display:flex}
+.studio-top{display:flex;align-items:center;justify-content:space-between;padding:14px 16px;
+border-bottom:1px solid rgba(255,255,255,.1);gap:8px}
+.studio-tabs{display:flex;gap:4px;padding:8px 12px;border-bottom:1px solid rgba(255,255,255,.08);
+overflow-x:auto;background:#0b0d13;scrollbar-width:none}
+.studio-tabs::-webkit-scrollbar{display:none}
+.studio-tabs button{background:transparent;color:#8c93a6;border:0;border-radius:8px;
+padding:6px 10px;font-size:.78rem;font-weight:700;cursor:pointer;white-space:nowrap}
+.studio-tabs button.active{background:rgba(255,255,255,.1);color:#fff}
+.studio-body{padding:14px 16px;overflow-y:auto;overflow-x:hidden;display:grid;gap:12px;flex:1;min-width:0}
+.studio-body > *{min-width:0;max-width:100%}
+.studio-foot{display:flex;gap:8px;padding:12px 16px;border-top:1px solid rgba(255,255,255,.1);background:#0b0d13}
+.fld{display:grid;gap:4px;font-size:.78rem;color:#b4bacb;min-width:0}
+.fld input,.fld textarea,.fld select{width:100%;background:#181b26;color:#f3f5fa;
+border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:7px 9px;font-size:.82rem;font-family:inherit;min-width:0;box-sizing:border-box}
+.fld textarea{min-height:72px;resize:vertical}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.row2 > *{min-width:0}
+.btn{background:#222636;color:#f3f5fa;border:1px solid rgba(255,255,255,.14);
+border-radius:8px;padding:7px 11px;font-size:.8rem;font-weight:700;cursor:pointer}
+.btn.pri{background:var(--accent);color:#090a0f;border:0;flex:1}
+.mini-card{background:#161924;border:1px solid rgba(255,255,255,.09);border-radius:10px;
+padding:10px;display:grid;gap:8px;min-width:0}
+.mini-card > *{min-width:0;max-width:100%}
+.studio-drawer .lrow > span:not(.acts){min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.studio-status{font-size:.78rem;color:#7ee787;min-height:18px}
+"""
+
+STUDIO_JS = r"""
+<button class="studio-btn" id="studioToggle" type="button">Customize</button>
+<aside class="studio-drawer" id="studioDrawer" aria-label="Shrine Customizer">
+  <div class="studio-top"><strong>Shrine Customizer</strong><button class="btn" id="studioClose" type="button">Close</button></div>
+  <div class="studio-tabs" id="studioTabs">
+    <button type="button" class="active" data-tab="profile">Profile</button><button type="button" data-tab="theme">Theme</button>
+    <button type="button" data-tab="layout">Layout</button><button type="button" data-tab="games">Games</button>
+    <button type="button" data-tab="lists">Lists</button><button type="button" data-tab="widgets">Widgets</button>
+  </div>
+  <div class="studio-body" id="studioBody"></div>
+  <div class="studio-foot"><span class="studio-status" id="studioStatus"></span><button class="btn pri" id="studioSave" type="button">Save &amp; Rebuild</button></div>
+</aside>
+<script>
+(()=>{
+const $=s=>document.querySelector(s),D=$("#studioDrawer"),B=$("#studioBody"),S=$("#studioStatus"),SEP="\u00a6";
+let cfg=null,G=[],TT={},tab="profile",sel="";
+const E=v=>String(v??"").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
+const get=(o,p)=>p.split(SEP).reduce((a,k)=>a==null?a:a[k],o);
+const put=(o,p,v)=>{const k=p.split(SEP);let c=o;k.slice(0,-1).forEach(x=>{if(c[x]==null||typeof c[x]!=="object")c[x]={};c=c[x]});c[k[k.length-1]]=v};
+const P=(...a)=>a.join(SEP);
+const F=(l,p,t="text",ph="")=>`<label class="fld">${l}<input type="${t}" data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="${E(ph)}"${t==="color"?' style="height:34px;padding:2px"':""}></label>`;
+const TA=(l,p)=>`<label class="fld">${l}<textarea data-p="${E(p)}">${E(get(cfg,p))}</textarea></label>`;
+const IM=(l,p)=>`<div class="fld">${l}<div class="upl"><input data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="path, URL or upload"><label class="btn">Upload<input type="file" accept="image/*,audio/*,video/*" hidden data-up="${E(p)}"></label></div></div>`;
+const btn=(t,a,x="")=>`<button class="btn" type="button" data-act="${a}" data-a="${E(x)}">${t}</button>`;
+const arr=v=>Array.isArray(v)?v:[];
+const gAll=(cur,lib)=>{
+  const custom = arr(cfg.custom_games).map(c=>({key:"custom:"+c.title,title:c.title}));
+  const libG = G.filter(g=>!g.key.startsWith("custom:"));
+  const all = libG.concat(custom);
+  return all.filter(g=>!(lib&&g.key.startsWith("custom:")))
+            .map(g=>`<option value="${E(g.key)}"${g.key===cur?" selected":""}>${E(g.title)}</option>`).join("");
+};
+const listTitle=k=>{const g=G.find(x=>x.key===k)||arr(cfg.custom_games).find(x=>"custom:"+x.title===k);return g?g.title:k};
+const tri=(l,p)=>{const v=get(cfg,p);return `<label class="fld">${l}<select data-p="${E(p)}" data-tri="1"><option value="">Auto (from Lymalink)</option><option value="true"${v===true?" selected":""}>Yes</option><option value="false"${v===false?" selected":""}>No</option></select></label>`};
+const chk=(l,p)=>`<label class="fld"><span><input type="checkbox" data-p="${E(p)}"${get(cfg,p)?" checked":""}> ${l}</span></label>`;
+const PRE={black:{background:"#0a0a0b",card:"#111113",text:"#f2f2f2",muted:"#8a8a90",accent:"#ffffff"},midnight:{background:"#0a0c14",card:"#10131d",text:"#e9edf7",muted:"#8791aa",accent:"#7c9cff"},crimson:{background:"#0b0809",card:"#141011",text:"#f4eeee",muted:"#9a8a8d",accent:"#e5484d"},light:{background:"#f6f6f7",card:"#ffffff",text:"#141416",muted:"#6b6b73",accent:"#111111"}};
+
+const T={
+profile:()=>`${F("Display name",P("profile","name"))}${F("Title badge",P("profile","title"))}${TA("Bio",P("profile","bio"))}${IM("Avatar",P("profile","avatar"))}
+<b>Links</b>${arr(cfg.profile.links).map((l,i)=>`<div class="mini-card"><div class="row2">${F("Label",P("profile","links",i,"label"))}${F("URL",P("profile","links",i,"url"))}</div>${btn("Remove","dl",i)}</div>`).join("")}${btn("+ Link","al")}
+<b>Header stats</b><div class="muted">Leave blank for automatic.</div><div class="row2">${F("Games",P("stat_overrides","games"))}${F("100%",P("stat_overrides","completed"))}${F("Achievements",P("stat_overrides","achievements"))}${F("Hours",P("stat_overrides","hours"))}</div>
+<b>Currently playing</b><label class="fld">Game<select data-p="${P("currently_playing","game")}"><option value="">None</option>${gAll(cfg.currently_playing.game)}</select></label>${F("Note",P("currently_playing","note"))}
+<b>Favorite games (first = crown)</b>${arr(cfg.favorites).map((f,i)=>`<div class="lrow"><select data-p="${P("favorites",i)}">${gAll(f)}</select><span class="acts">${btn("↑","fv",i+",-1")}${btn("↓","fv",i+",1")}${btn("✕","fv",i+",x")}</span></div>`).join("")}
+<div class="lrow"><select id="favAdd"><option value="">Add a game...</option>${gAll("")}</select>${btn("Add","fa")}</div>`,
+theme:()=>`<b>Presets</b><div class="row2">${Object.keys(PRE).map(n=>btn(n[0].toUpperCase()+n.slice(1),"pre",n)).join("")}</div>
+<div class="row2">${F("Background",P("theme","background"),"color")}${F("Cards",P("theme","card"),"color")}${F("Text",P("theme","text"),"color")}${F("Accent",P("theme","accent"),"color")}</div>
+${F("Muted text",P("theme","muted"),"color")}${F("Font family",P("theme","font"))}<div class="row2">${F("Corner radius (px)",P("theme","radius"),"number")}${F("Page width (px)",P("theme","width"),"number")}</div>
+<b>Wallpaper</b>
+${IM("Wallpaper — image, animated gif, or video (webm/mp4)",P("theme","wallpaper"))}
+<div class="muted" style="margin-top:-4px">GIFs and images become the page background. WebM / MP4 videos autoplay muted and loop behind the whole page.</div>
+<div class="row2">${F("Wallpaper dimming (0-100, higher = darker)",P("theme","wallpaper_dim"),"number")}${F("Center page opacity (0-100)",P("theme","page_opacity"),"number")}</div>
+<div class="muted" style="margin-top:-4px"><b>Dimming</b> darkens the wallpaper overlay. <b>Center page opacity</b>: 0 = wallpaper shows through the content column, 100 = solid column (works for image, gif, and video wallpapers).</div>
+${IM("Background music",P("theme","music"))}`,
+layout:()=>{const L=cfg.layout||{},row=(k,i,id,ops)=>`<div class="lrow"><span>${E(TT[id]||id)}</span><span class="acts">${ops.map(o=>btn(o[0],"ly",`${k},${i},${o[1]}`)).join("")}</span></div>`;
+const col=(k,n)=>`<b>${n}</b>`+(arr(L[k]).map((id,i)=>row(k,i,id,[["↑","up"],["↓","down"],[k==="main"?"→ Side":"← Main","move"],["Hide","hide"]])).join("")||'<div class="muted">Empty</div>');
+return `<div class="muted">Reorder sections, move them between columns, or hide them.</div>${col("main","Main column")}${col("side","Right column")}<b>Hidden</b>`+(arr(L.hidden).map((id,i)=>row("hidden",i,id,[["Show","show"]])).join("")||'<div class="muted">Nothing hidden</div>')},
+games:()=>{const g=G.find(x=>x.key===sel);
+return `<div class="mini-card"><strong>Edit a library game</strong><input id="gf" placeholder="Filter..."><select id="gsel" size="7">${G.filter(x=>!x.key.startsWith("custom:")).map(x=>`<option value="${E(x.key)}"${x.key===sel?" selected":""}>${E(x.title)}</option>`).join("")}</select></div>`
++(g?`<div class="mini-card"><strong>${E(g.title)}</strong>${F("Title",P("overrides",sel,"title"),"text",g.title)}${F("Hours",P("overrides",sel,"hours"),"number",g.hours)}${IM("Cover art",P("overrides",sel,"cover"))}${tri("100% completed",P("overrides",sel,"completed"))}${chk("Hide from profile",P("overrides",sel,"hide"))}${btn("Reset to Lymalink","rs")}<div class="muted">Anything you set here is locked: Lymalink syncs never overwrite it.</div></div>`:'<div class="muted">Pick a game, or hover a poster on the page and click the pencil.</div>')
++`<b id="customGamesSection">Custom games</b><div class="muted" style="margin-top:-6px;margin-bottom:4px">Custom games show up in the library, favorites, and lists.</div>`
++arr(cfg.custom_games).map((c,i)=>`<div class="mini-card" data-cg="${i}">${F("Title",P("custom_games",i,"title"))}<div class="row2">${F("Hours",P("custom_games",i,"hours"),"number")}${F("Source",P("custom_games",i,"source"))}</div>${IM("Cover art",P("custom_games",i,"cover"))}${chk("100% completed",P("custom_games",i,"completed"))}${btn("Remove","dc",i)}</div>`).join("")+btn("+ Custom game","ac")},
+lists:()=>{
+  return `<div class="muted" style="margin-bottom:8px">Three modes: <b>Flat</b> (grid), <b>Ranked</b> (#1, #2, ...), <b>Tier list</b> (S/A/B rows with custom colors). Every list also appears in the <b>Lists</b> tab on the public site.</div>`
+  + arr(cfg.lists).map((L,li)=>{
+    const mode = L.mode || "flat";
+    let content = "";
+    if (mode === "tier") {
+      content = arr(L.tiers).map((t,ti)=>{
+        const items = arr(t.items).map((k,ki)=>`<div class="lrow"><span>${E(listTitle(k))}</span><span class="acts">${btn("↑","lti",`${li},${ti},${ki},-1`)}${btn("↓","lti",`${li},${ti},${ki},1`)}${btn("✕","lti",`${li},${ti},${ki},x`)}</span></div>`).join("");
+        return `<div class="mini-card">
+          <div class="row2">${F("Tier name",P("lists",li,"tiers",ti,"name"))}${F("Color",P("lists",li,"tiers",ti,"color"),"color")}</div>
+          ${items || '<div class="muted">No games in this tier yet</div>'}
+          <div class="lrow"><select><option value="">Add game...</option>${gAll("")}</select>${btn("Add","lat",`${li},${ti}`)}</div>
+          ${btn("Remove tier","dti",`${li},${ti}`)}
+        </div>`;
+      }).join("");
+      content += btn("+ Add tier","atier",li);
+    } else {
+      content = arr(L.items).map((k,ki)=>`<div class="lrow"><span>${E(listTitle(k))}</span><span class="acts">${btn("↑","li",`${li},${ki},-1`)}${btn("↓","li",`${li},${ki},1`)}${btn("✕","li",`${li},${ki},x`)}</span></div>`).join("");
+      content += `<div class="lrow"><select><option value="">Add game...</option>${gAll("")}</select>${btn("Add","la",li)}</div>`;
+    }
+    return `<div class="mini-card" data-list="${li}">
+      ${F("Title",P("lists",li,"title"))}
+      ${TA("Description (optional)",P("lists",li,"description"))}
+      <label class="fld">Display mode<select data-p="${P("lists",li,"mode")}">
+        <option value="flat"${mode==="flat"?" selected":""}>Flat grid</option>
+        <option value="ranked"${mode==="ranked"?" selected":""}>Ranked (#1, #2, ...)</option>
+        <option value="tier"${mode==="tier"?" selected":""}>Tier list (S/A/B...)</option>
+      </select></label>
+      ${chk("Place in right column",P("lists",li,"side"))}
+      ${content}
+      ${btn("Delete list","dli",li)}
+    </div>`;
+  }).join("")
+  + btn("+ New list","nl");
+},
+widgets:()=>`<b>Widgets</b>`+arr(cfg.widgets).map((w,wi)=>w.type==="text"?`<div class="mini-card">${F("Title",P("widgets",wi,"title"))}${TA("Text",P("widgets",wi,"text"))}${btn("Delete widget","dw",wi)}</div>`:
+`<div class="mini-card">${F("Gallery title",P("widgets",wi,"title"))}${arr(w.items).map((it,ii)=>`<div class="mini-card">${IM("Image",P("widgets",wi,"items",ii,"image"))}${F("Caption (Name | subtitle)",P("widgets",wi,"items",ii,"caption"))}${chk("Crown",P("widgets",wi,"items",ii,"crown"))}${btn("Remove image","di",wi+","+ii)}</div>`).join("")}<div class="row2">${btn("+ Image","ai",wi)}${btn("Delete widget","dw",wi)}</div></div>`).join("")
++`<div class="row2">${btn("+ Gallery","ag")}${btn("+ Text block","at")}</div>
+<b>Setup</b><div class="mini-card">${IM("Setup photo",P("setup","photo"))}${arr(cfg.setup&&cfg.setup.items).map((it,i)=>`<div class="row2">${F("Label",P("setup","items",i,"label"))}${F("Value",P("setup","items",i,"value"))}</div>${btn("Remove","ds",i)}`).join("")}${btn("+ Setup item","as")}</div>
+<b>Custom trophies</b>${arr(cfg.custom_achievements).map((c,i)=>`<div class="mini-card">${F("Title",P("custom_achievements",i,"title"))}${F("Description",P("custom_achievements",i,"desc"))}${IM("Icon",P("custom_achievements",i,"icon"))}${btn("Remove","dt",i)}</div>`).join("")}${btn("+ Trophy","atr")}
+<b>Reviews</b>${arr(cfg.reviews).map((r,i)=>`<div class="mini-card"><label class="fld">Game<select data-p="${P("reviews",i,"game")}">${gAll(r.game)}</select></label><div class="row2">${F("Rating (0-5)",P("reviews",i,"rating"),"number")}${F("Date",P("reviews",i,"date"))}</div>${F("Headline",P("reviews",i,"headline"))}${TA("Review",P("reviews",i,"text"))}${btn("Remove","dr",i)}</div>`).join("")}${btn("+ Review","ar")}`
+};
+const nid=()=>"w"+Date.now().toString(36);
+const nLid=()=>"L"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
+const A={
+al(){if(!cfg.profile)cfg.profile={};if(!Array.isArray(cfg.profile.links))cfg.profile.links=[];cfg.profile.links.push({label:"Link",url:"https://"})},dl(i){arr(cfg.profile.links).splice(+i,1)},
+fa(){const v=$("#favAdd").value;if(v){if(!Array.isArray(cfg.favorites))cfg.favorites=[];cfg.favorites.push(v)}},
+fv(a){const[i,d]=a.split(","),f=arr(cfg.favorites),n=+i;if(d==="x")f.splice(n,1);else{const m=n+ +d;if(m>=0&&m<f.length)[f[n],f[m]]=[f[m],f[n]]}},
+pre(n){Object.assign(cfg.theme,PRE[n])},
+ly(a){const[l,i,op]=a.split(","),n=+i,L=cfg.layout;if(!L)return;if(!Array.isArray(L[l]))L[l]=[];const arr2=L[l];
+if(op==="up"&&n>0)[arr2[n-1],arr2[n]]=[arr2[n],arr2[n-1]];else if(op==="down"&&n<arr2.length-1)[arr2[n+1],arr2[n]]=[arr2[n],arr2[n+1]];
+else if(op==="move"){const dest=l==="main"?"side":"main";if(!Array.isArray(L[dest]))L[dest]=[];L[dest].push(arr2.splice(n,1)[0])}else if(op==="hide"){if(!Array.isArray(L.hidden))L.hidden=[];L.hidden.push(arr2.splice(n,1)[0])}else if(op==="show"){if(!Array.isArray(L.main))L.main=[];L.main.push(arr2.splice(n,1)[0])}},
+rs(){delete cfg.overrides[sel]},
+ac(){if(!Array.isArray(cfg.custom_games))cfg.custom_games=[];cfg.custom_games.push({title:"New game",hours:1,source:"Standalone",cover:"",completed:false,achievements:[]})},dc(i){arr(cfg.custom_games).splice(+i,1)},
+ag(){if(!Array.isArray(cfg.widgets))cfg.widgets=[];const id=nid();cfg.widgets.push({id,type:"gallery",title:"New gallery",items:[{image:"",caption:""}]});if(!cfg.layout)cfg.layout={main:[],side:[],hidden:[]};if(!Array.isArray(cfg.layout.main))cfg.layout.main=[];cfg.layout.main.push(id)},
+at(){if(!Array.isArray(cfg.widgets))cfg.widgets=[];const id=nid();cfg.widgets.push({id,type:"text",title:"New text block",text:""});if(!cfg.layout)cfg.layout={main:[],side:[],hidden:[]};if(!Array.isArray(cfg.layout.main))cfg.layout.main=[];cfg.layout.main.push(id)},
+dw(i){arr(cfg.widgets).splice(+i,1)},ai(i){const w=cfg.widgets[+i];if(w){if(!Array.isArray(w.items))w.items=[];w.items.push({image:"",caption:""})}},di(a){const[w,i]=a.split(",");const W=cfg.widgets[+w];if(W&&Array.isArray(W.items))W.items.splice(+i,1)},
+as(){if(!cfg.setup||typeof cfg.setup!=="object")cfg.setup={photo:"",items:[]};if(!Array.isArray(cfg.setup.items))cfg.setup.items=[];cfg.setup.items.push({label:"Item",value:""})},ds(i){arr(cfg.setup&&cfg.setup.items).splice(+i,1)},
+atr(){if(!Array.isArray(cfg.custom_achievements))cfg.custom_achievements=[];cfg.custom_achievements.push({title:"New trophy",desc:"",icon:"",game:""})},dt(i){arr(cfg.custom_achievements).splice(+i,1)},
+ar(){if(!Array.isArray(cfg.reviews))cfg.reviews=[];cfg.reviews.push({game:"",rating:5,headline:"",date:"",text:""})},dr(i){arr(cfg.reviews).splice(+i,1)},
+nl(){
+  if(!Array.isArray(cfg.lists))cfg.lists=[];
+  const id=nLid();
+  cfg.lists.push({id,title:"New list",description:"",mode:"flat",items:[],tiers:[],side:false});
+  if(!cfg.layout)cfg.layout={main:[],side:[],hidden:[]};
+  if(!Array.isArray(cfg.layout.main))cfg.layout.main=[];
+  cfg.layout.main.push("list:"+id);
+},
+dli(li){
+  const L=cfg.lists[+li];if(!L)return;
+  const lid="list:"+L.id;
+  cfg.lists.splice(+li,1);
+  ["main","side","hidden"].forEach(k=>{
+    const a=cfg.layout&&cfg.layout[k];
+    if(Array.isArray(a)){const i=a.indexOf(lid);if(i>-1)a.splice(i,1)}
+  });
+},
+la(li,selVal){const L=cfg.lists[+li];if(!L||!selVal)return;if(!Array.isArray(L.items))L.items=[];L.items.push(selVal)},
+li(a){const[li,ii,op]=a.split(","),L=cfg.lists[+li];if(!L||!Array.isArray(L.items))return;const n=+ii;
+  if(op==="x")L.items.splice(n,1);
+  else{const m=n+(+op);if(m>=0&&m<L.items.length)[L.items[n],L.items[m]]=[L.items[m],L.items[n]]}},
+atier(li){const L=cfg.lists[+li];if(!L)return;if(!Array.isArray(L.tiers))L.tiers=[];
+  const names=["S","A","B","C","D","E","F","G"];
+  const palette=["#ff6b6b","#ffa94d","#ffd43b","#69db7c","#4dabf7","#b197fc","#f783ac"];
+  const n=L.tiers.length;L.tiers.push({name:names[n]||("T"+n),color:palette[n%palette.length],items:[]})},
+dti(a){const[li,ti]=a.split(","),L=cfg.lists[+li];if(!L||!Array.isArray(L.tiers))return;L.tiers.splice(+ti,1)},
+lat(a,selVal){const[li,ti]=a.split(","),L=cfg.lists[+li];if(!L||!selVal)return;if(!Array.isArray(L.tiers))L.tiers=[];
+  const T=L.tiers[+ti];if(!T)return;if(!Array.isArray(T.items))T.items=[];T.items.push(selVal)},
+lti(a){const[li,ti,ii,op]=a.split(","),L=cfg.lists[+li];if(!L||!Array.isArray(L.tiers))return;
+  const T=L.tiers[+ti];if(!T||!Array.isArray(T.items))return;const n=+ii;
+  if(op==="x")T.items.splice(n,1);
+  else{const m=n+(+op);if(m>=0&&m<T.items.length)[T.items[n],T.items[m]]=[T.items[m],T.items[n]]}}
+};
+
+function draw(){if(!cfg)return;const y=B.scrollTop;
+  arr(cfg.widgets).forEach(w=>TT[w.id]=w.title||"Widget");
+  arr(cfg.lists).forEach(L=>{if(L.id)TT["list:"+L.id]=L.title||"List"});
+  B.innerHTML=T[tab]();
+  document.querySelectorAll("#studioTabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
+  B.querySelectorAll("[data-p]").forEach(el=>el.oninput=()=>{
+    let v=el.type==="checkbox"?el.checked:el.value;
+    if(el.type==="number")v=v===""?"":+v;
+    if(el.dataset.tri)v=v==="true"?true:v==="false"?false:"";
+    put(cfg,el.dataset.p,v);
+    const parts=el.dataset.p.split(SEP);
+    if(parts[0]==="lists" && parts[2]==="side"){
+      const L=cfg.lists[+parts[1]];if(L){const lid="list:"+L.id;
+        if(!cfg.layout)cfg.layout={main:[],side:[],hidden:[]};
+        ["main","side"].forEach(k=>{if(!Array.isArray(cfg.layout[k]))cfg.layout[k]=[]});
+        const src=v?"main":"side", dst=v?"side":"main";
+        const i=cfg.layout[src].indexOf(lid);if(i>-1)cfg.layout[src].splice(i,1);
+        if(!cfg.layout[dst].includes(lid))cfg.layout[dst].push(lid);
+      }
+    }
+    if(parts[parts.length-1]==="mode")draw();
+  });
+  B.querySelectorAll("[data-up]").forEach(el=>el.onchange=async()=>{const f=el.files[0];if(!f)return;S.textContent="Uploading...";
+    try{const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f}),j=await r.json();put(cfg,el.dataset.up,j.path);S.textContent="Uploaded";draw()}
+    catch(err){S.textContent="Upload failed: "+err.message}});
+  const gs=$("#gsel");if(gs){gs.onchange=()=>{sel=gs.value;draw()};const gf=$("#gf");gf.oninput=()=>{const v=gf.value.toLowerCase();[...gs.options].forEach(o=>o.hidden=!o.text.toLowerCase().includes(v))}}
+  B.scrollTop=y;
+}
+B.onclick=e=>{
+  const b=e.target.closest("[data-act]");if(!b)return;
+  const row=b.closest(".lrow");
+  const selEl=row?row.querySelector("select"):null;
+  A[b.dataset.act](b.dataset.a, selEl?selEl.value:"");
+  draw();
+};
+async function load(){if(cfg)return;const j=await (await fetch("/api/state")).json();
+  cfg=j.config;G=j.games;TT=j.titles;cfg.layout=j.layout||{main:[],side:[],hidden:[]};
+  if(!Array.isArray(cfg.widgets))cfg.widgets=[];cfg.widgets.forEach((w,i)=>w.id=w.id||"w"+i);
+  if(!Array.isArray(cfg.favorites))cfg.favorites=[];
+  if(!Array.isArray(cfg.lists))cfg.lists=[];
+  cfg.lists.forEach(L=>{if(!L.id)L.id=nLid();if(!Array.isArray(L.items))L.items=[];if(!Array.isArray(L.tiers))L.tiers=[];if(!L.mode)L.mode="flat"});
+  cfg.favorites=cfg.favorites.map(r=>{const g=G.find(x=>x.key===r||x.title.toLowerCase()===String(r).toLowerCase());return g?g.key:r});
+}
+async function open(t){await load();D.classList.add("open");if(t)tab=t;draw()}
+$("#studioToggle").onclick=()=>open();$("#studioClose").onclick=()=>D.classList.remove("open");
+document.querySelectorAll("#studioTabs button").forEach(b=>b.onclick=()=>{tab=b.dataset.tab;draw()});
+document.addEventListener("click",e=>{const b=e.target.closest(".edit");if(!b)return;e.preventDefault();e.stopPropagation();
+const k=b.dataset.key;
+if(k && k.startsWith("custom:")){sel="";open("games").then(()=>{const el=document.getElementById("customGamesSection");
+if(el){el.scrollIntoView({behavior:"smooth",block:"start"});el.classList.remove("flash");void el.offsetWidth;el.classList.add("flash")}})}
+else {sel=k||"";open("games")}},true);
+$("#studioSave").onclick=async()=>{S.textContent="Saving...";
+try{const r=await fetch("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(cfg)});
+const j=await r.json();
+if(j.ok){S.textContent="Saved!";setTimeout(()=>location.reload(),250)}else{S.textContent="Error: "+(j.error||"unknown")}}
+catch(err){S.textContent="Save failed: "+err.message}};
+})();
+</script>
+"""
+
+
+BUILTIN = {"favorites": "Favorite Games", "trophies": "Trophy Showcase", "bio": "Bio", "setup_photo": "Setup Photo",
+           "recent": "Recent Games", "reviews": "Reviews", "year": "Year Overview", "playing": "Currently Playing",
+           "setup_list": "Setup List"}
+CLOCK = '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>'
+TROPHY = '<svg class="ic" viewBox="0 0 24 24"><path d="M8 21h8M12 17v4M7 4h10v5a5 5 0 0 1-10 0zM17 5h3v2a3 3 0 0 1-3 3M7 5H4v2a3 3 0 0 0 3 3"/></svg>'
+CROWN = '<svg class="crown-ic" viewBox="0 0 24 24"><path d="M3 7l4.5 4L12 4l4.5 7L21 7l-2 12H5z"/></svg>'
+
+SCRIPT = """<script>(()=>{const d=document;d.documentElement.classList.add('js');
+const tabs=[...d.querySelectorAll('[data-t]')],ps=[...d.querySelectorAll('.panel')];
+const show=n=>{tabs.forEach(t=>t.classList.toggle('on',t.dataset.t===n&&!!t.closest('.tabs')));ps.forEach(p=>p.hidden=p.dataset.p!==n)};
+tabs.forEach(t=>t.onclick=()=>{show(t.dataset.t);scrollTo({top:0,behavior:'smooth'})});
+const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.05});
+d.querySelectorAll('.rv-on').forEach(el=>io.observe(el));
+d.querySelectorAll('[data-count]').forEach(el=>{const n=+el.dataset.count,t0=performance.now();(function s(t){const p=Math.min(1,(t-t0)/1000);
+el.textContent=Math.round(n*(1-Math.pow(1-p,3))).toLocaleString();if(p<1)requestAnimationFrame(s)})(t0)});
+const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+if(reduced){d.querySelectorAll('.wpbg video').forEach(v=>{try{v.pause();v.removeAttribute('autoplay')}catch(e){}})}
+
+d.querySelectorAll('.car').forEach(car=>{
+  const scroll=car.querySelector('.tps'),track=car.querySelector('.tps-track');
+  if(!scroll||!track)return;
+
+  const tip=document.createElement('div');tip.className='tt';document.body.appendChild(tip);
+  let currentTp=null;
+  const place=(cx,cy)=>{
+    const w=tip.offsetWidth||0,h=tip.offsetHeight||0;
+    let x=cx+14,y=cy+14;
+    if(x+w>innerWidth-6) x=cx-w-14;
+    if(y+h>innerHeight-6) y=cy-h-14;
+    tip.style.left=x+'px';tip.style.top=y+'px';
+  };
+  scroll.addEventListener('mouseover',e=>{
+    const tp=e.target.closest('.tp');
+    if(!tp)return;
+    if(tp.contains(e.relatedTarget))return;
+    if(currentTp===tp)return;
+    currentTp=tp;
+    tip.innerHTML='';
+    const name=tp.getAttribute('data-tt')||'';
+    const game=tp.getAttribute('data-ts')||'';
+    const b=document.createElement('b');b.textContent=name;tip.appendChild(b);
+    if(game){const g=document.createElement('div');g.className='tt-g';g.textContent=game;tip.appendChild(g)}
+    place(e.clientX,e.clientY);
+    tip.classList.add('on');
+  });
+  scroll.addEventListener('mouseout',e=>{
+    const tp=e.target.closest('.tp');
+    if(!tp)return;
+    if(tp.contains(e.relatedTarget))return;
+    if(tp===currentTp){currentTp=null;tip.classList.remove('on')}
+  });
+  scroll.addEventListener('mousemove',e=>{if(currentTp)place(e.clientX,e.clientY)});
+
+  const orig=track.innerHTML;
+  track.innerHTML=orig+orig;
+  let guard=0;
+  while(track.scrollWidth < scroll.clientWidth*2 && guard<12){track.innerHTML+=orig;guard++}
+  const firstTile=track.firstElementChild;if(!firstTile)return;
+  const marginR=parseFloat(getComputedStyle(firstTile).marginRight)||0;
+  const tileW=firstTile.getBoundingClientRect().width+marginR;
+  const tilesPerCopy=(orig.match(/class="tp"/g)||[]).length;
+  const copyWidth=tilesPerCopy*tileW;
+  if(copyWidth<1)return;
+
+  let x=-copyWidth,paused=false,last=performance.now();
+  car.addEventListener('mouseenter',()=>paused=true);
+  car.addEventListener('mouseleave',()=>paused=false);
+  function tick(now){const dt=Math.min(64,now-last)/1000;last=now;
+    if(!reduced && !paused){x+=22*dt;if(x>=0)x-=copyWidth}
+    track.style.transform='translateX('+x.toFixed(2)+'px)';
+    requestAnimationFrame(tick);
+  }
+  requestAnimationFrame(tick);
+});
+
+const ag=d.getElementById('achg'),agrid=d.getElementById('achgrid');
+if(ag&&agrid){
+  const rows=[...agrid.children];
+  const sort=(m)=>{
+    const s=rows.slice();
+    if(m==='dn')s.sort((a,b)=>(+b.dataset.date)-(+a.dataset.date));
+    else if(m==='do')s.sort((a,b)=>(+a.dataset.date)-(+b.dataset.date));
+    else if(m==='g')s.sort((a,b)=>a.dataset.game.localeCompare(b.dataset.game)||a.dataset.name.localeCompare(b.dataset.name));
+    else if(m==='n')s.sort((a,b)=>a.dataset.name.localeCompare(b.dataset.name));
+    s.forEach(r=>agrid.appendChild(r));
+  };
+  ag.addEventListener('change',()=>sort(ag.value));
+}
+
+const enhanceSelect=sel=>{
+  if(!sel||sel.dataset.enhanced)return;
+  sel.dataset.enhanced='1';
+  const wrap=document.createElement('div');wrap.className='csel';
+  const btn=document.createElement('button');btn.type='button';btn.className='csel-btn';
+  const popup=document.createElement('div');popup.className='csel-pop';
+  const sync=()=>{
+    const opt=sel.options[sel.selectedIndex];
+    btn.textContent=opt?opt.text:'';
+    popup.querySelectorAll('.csel-opt').forEach((el,i)=>el.classList.toggle('sel',i===sel.selectedIndex));
+  };
+  [...sel.options].forEach((o,i)=>{
+    const opt=document.createElement('div');opt.className='csel-opt';opt.textContent=o.text;
+    opt.addEventListener('click',ev=>{
+      ev.stopPropagation();
+      sel.selectedIndex=i;
+      sel.dispatchEvent(new Event('input',{bubbles:true}));
+      sel.dispatchEvent(new Event('change',{bubbles:true}));
+      sync();wrap.classList.remove('open');
+    });
+    popup.appendChild(opt);
+  });
+  btn.addEventListener('click',ev=>{ev.stopPropagation();wrap.classList.toggle('open')});
+  d.addEventListener('click',e=>{if(!wrap.contains(e.target))wrap.classList.remove('open')});
+  sel.style.display='none';
+  sel.parentNode.insertBefore(wrap,sel);
+  wrap.appendChild(btn);wrap.appendChild(popup);wrap.appendChild(sel);
+  sel.addEventListener('change',sync);
+  sync();
+};
+d.querySelectorAll('.page select').forEach(enhanceSelect);
+
+const q=d.getElementById('q'),s=d.getElementById('srt'),g=d.getElementById('allg');
+if(q){const f=()=>{const v=q.value.toLowerCase(),k=s.value;
+  [...g.children].sort((a,b)=>k==='n'?a.dataset.name.localeCompare(b.dataset.name):k==='c'?b.dataset.c-a.dataset.c:b.dataset.h-a.dataset.h)
+  .forEach(i=>{i.hidden=!i.dataset.name.includes(v);g.appendChild(i)})};
+  q.oninput=f;s.onchange=f;
+}})();</script>"""
+
+
+def wid(cfg, i):
+    return cfg["widgets"][i].get("id") or f"w{i}"
+
+
+def block_titles(cfg):
+    t = dict(BUILTIN)
+    for i, w in enumerate(cfg["widgets"]):
+        t[wid(cfg, i)] = w.get("title") or "Widget"
+    for L in cfg.get("lists", []):
+        if L.get("id"):
+            t["list:" + L["id"]] = L.get("title") or "List"
+    return t
+
+
+def effective_layout(cfg):
+    lay, ws = cfg.get("layout") or {}, cfg["widgets"]
+    pick_ = lambda typ, side: [wid(cfg, i) for i, w in enumerate(ws) if w.get("type") == typ and bool(w.get("side")) == side]
+    dm = ["favorites"] + pick_("gallery", False) + ["trophies", "bio"] + pick_("text", False) + ["setup_photo", "recent", "reviews"]
+    ds = ["year", "playing", "setup_list"] + pick_("gallery", True) + pick_("text", True)
+    known = set(block_titles(cfg))
+    mm = [i for i in lay.get("main", []) if i in known]
+    ss = [i for i in lay.get("side", []) if i in known]
+    hid = [i for i in lay.get("hidden", []) if i in known]
+    seen = set(mm + ss + hid)
+    return mm + [i for i in dm if i not in seen], ss + [i for i in ds if i not in seen], hid
+
+
+def fmt_h(h):
+    h = float(h or 0)
+    whole = int(h)
+    m = int(round((h - whole) * 60))
+    return f"{whole:,}h {m:02d}m" if m else f"{whole:,}h"
+
+
+def fmt_n(n):
+    n = float(n)
+    return (f"{n / 1000:.1f}".rstrip("0").rstrip(".") + "k") if n >= 1000 else f"{int(round(n)):,}"
+
+
+def md(t):
+    t = esc(str(t or ""))
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    return re.sub(r"(https?://[^\s<]+)", r'<a href="\1">\1</a>', t)
+
+
+def _hbar(label, value, maxv, fmt_value):
+    pct = (value / maxv * 100) if maxv else 0
+    return (f'<div class="hbar"><div class="hbar-label"><span>{esc(str(label))}</span>'
+            f'<span class="muted">{esc(fmt_value)}</span></div>'
+            f'<div class="hbar-track"><i style="width:{pct:.1f}%"></i></div></div>')
+
+
+def build_stats(allg, unlocked, n_ach, tot_h, done_n, tot_a):
+    avg_h = tot_h / len(allg) if allg else 0
+    perfect_pct = (done_n / len(allg) * 100) if allg else 0
+    kpis = (f'<div class="kpi"><b>{len(allg):,}</b><span>Games</span></div>'
+            f'<div class="kpi"><b>{fmt_h(tot_h)}</b><span>Total playtime</span></div>'
+            f'<div class="kpi"><b>{n_ach:,}</b><span>Achievements</span></div>'
+            f'<div class="kpi"><b>{done_n}</b><span>Perfect games</span></div>')
+
+    src_hours = {}
+    for g in allg:
+        src_hours[g["source"] or "Unknown"] = src_hours.get(g["source"] or "Unknown", 0) + g["hours"]
+    src_max = max(src_hours.values()) if src_hours else 1
+    src_bars = "".join(_hbar(k, v, src_max, fmt_h(v)) for k, v in sorted(src_hours.items(), key=lambda x: -x[1]))
+
+    buckets = [("0%", 0, 0), ("1-25%", 1, 25), ("26-50%", 26, 50),
+               ("51-75%", 51, 75), ("76-99%", 76, 99), ("100%", 100, 100)]
+    bc = {b[0]: 0 for b in buckets}
+    for g in allg:
+        pct = 100 if g["done"] else (g["un"] / g["tot"] * 100 if g["tot"] else 0)
+        for name, lo, hi in buckets:
+            if lo <= pct <= hi:
+                bc[name] += 1
+                break
+    bc_max = max(bc.values()) if bc else 1
+    comp_bars = "".join(_hbar(k, v, bc_max, str(v)) for k, v in bc.items())
+
+    yr = Counter()
+    for x, _gg in unlocked:
+        t = ts(x.get("time"))
+        if t > 0:
+            yr[datetime.fromtimestamp(t).year] += 1
+    yr_max = max(yr.values()) if yr else 1
+    yr_bars = "".join(_hbar(y, n, yr_max, str(n)) for y, n in sorted(yr.items(), reverse=True))
+
+    top_max = allg[0]["hours"] if allg else 1
+    top_bars = "".join(_hbar(g["title"], g["hours"], top_max, fmt_h(g["hours"])) for g in allg[:10])
+
+    avg_line = (f'<div class="hbar"><div class="hbar-label"><span>Average per game</span>'
+                f'<span class="muted">{fmt_h(avg_h)}</span></div></div>'
+                f'<div class="hbar"><div class="hbar-label"><span>Perfect-game rate</span>'
+                f'<span class="muted">{perfect_pct:.1f}%</span></div></div>')
+
+    no = '<div class="muted">No data yet.</div>'
+    return (f'<div class="kpis">{kpis}</div>'
+            f'<div class="stats-grid">'
+            f'<div class="stat-card"><h3>Playtime by source</h3>{src_bars or no}</div>'
+            f'<div class="stat-card"><h3>Completion breakdown</h3>{comp_bars or no}</div>'
+            f'<div class="stat-card"><h3>Achievements by year</h3>{yr_bars or no}</div>'
+            f'<div class="stat-card"><h3>Top 10 most played</h3>{top_bars or no}</div>'
+            f'<div class="stat-card"><h3>Overview</h3>{avg_line}</div>'
+            f'</div>')
+
+
+def render(cfg, games, out, embed, studio=False):
+    cache = {}
+
+    def img(p):
+        if not p:
+            return ""
+        p = str(p)
+        if p.startswith(("http://", "https://", "data:")):
+            return p
+        f = Path(p)
+        f = f if f.is_absolute() else HERE / f
+        if not f.is_file():
+            return ""
+        if f not in cache:
+            if embed:
+                mime = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
+                cache[f] = f"data:{mime};base64," + base64.b64encode(f.read_bytes()).decode()
+            else:
+                name = hashlib.md5(str(f).encode()).hexdigest()[:12] + f.suffix.lower()
+                (out / "assets").mkdir(parents=True, exist_ok=True)
+                shutil.copy2(f, out / "assets" / name)
+                cache[f] = "assets/" + name
+        return cache[f]
+
+    P, T, S, ov = cfg["profile"], cfg["theme"], cfg["stat_overrides"], cfg["overrides"]
+    games = {k: g for k, g in games.items() if not (ov.get(k) or ov.get(g["title"]) or {}).get("hide")}
+    allg = sorted(games.values(), key=lambda g: -g["hours"])
+    blocks = {}
+
+    def add(bid, title, body):
+        if body:
+            blocks[bid] = (title, body)
+
+    def gcard(g, crown=False, date=False, name=False, attrs=""):
+        c = img(g["cover"])
+        pic = f'<img src="{c}" alt="{esc(g["title"])}" loading="lazy">' if c else f'<div class="ph">{esc(g["title"])}</div>'
+        if g["done"]:
+            right = f'<span class="ok">{TROPHY}100%</span>'
+        elif g["tot"]:
+            right = f'<span>{TROPHY}{g["un"]}/{g["tot"]}</span>'
+        else:
+            right = ""
+        dt = f'<div class="dt">{esc(fmt_date(g["last"]).split(",")[0])}</div>' if date and g["last"] else ""
+        nm = f'<div class="nm">{esc(g["title"])}</div>' if name else ""
+        ed = f'<button class="edit" data-key="{esc(g["key"])}" type="button" title="Edit">&#9998;</button>' if studio else ""
+        return (f'<div class="gw" {attrs}>{CROWN if crown else ""}<div class="{"gc crown" if crown else "gc"}">{pic}{ed}'
+                f'<div class="ov"><span>{CLOCK}{fmt_h(g["hours"])}</span>{right}</div></div>{nm}{dt}</div>')
+
+    def gal(i):
+        im = img(i.get("image"))
+        head, _, sub = (i.get("caption") or "").partition("|")
+        cap = f'<div class="cap"><b>{esc(head.strip())}</b><span>{esc(sub.strip())}</span></div>' if head.strip() else ""
+        crown = bool(i.get("crown"))
+        return (f'<div class="gw">{CROWN if crown else ""}<div class="{"gc sq crown" if crown else "gc sq"}">'
+                f'<img src="{im}" alt="{esc(head.strip())}" loading="lazy">{cap}</div></div>')
+
+    def arow(n, ic, gt, dt, d, dts=0):
+        i = img(ic)
+        inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy">' if i else '<div class="ai">&#9733;</div>'
+        sub = esc(gt) + (" &middot; " + esc(dt) if dt else "")
+        attrs = f'data-name="{esc(str(n).lower())}" data-game="{esc(str(gt).lower())}" data-date="{dts}"'
+        return (f'<div class="a" {attrs}>{inner}<div><b>{esc(n)}</b><div class="muted">{sub}</div>'
+                f'{"<div class=muted>" + esc(d) + "</div>" if d else ""}</div></div>')
+
+    cv = lambda g: 1.0 if g["done"] else (g["un"] / g["tot"] if g["tot"] else 0.0)
+    done_n = sum(1 for g in allg if g["done"])
+    n_ach = sum(g["un"] for g in allg)
+    tot_h = sum(g["hours"] for g in allg)
+
+    def stat(label, key, val):
+        if key in S:
+            return f'<div><b>{esc(str(S[key]))}</b><span>{label}</span></div>'
+        if val < 1000:
+            return f'<div><b data-count="{int(val)}">{int(val)}</b><span>{label}</span></div>'
+        return f'<div><b>{fmt_n(val)}</b><span>{label}</span></div>'
+
+    links = "".join(f'<a href="{esc(l["url"])}">{esc(l["label"])}</a>' for l in P["links"])
+    av = img(P["avatar"])
+    av_html = (f'<img class="av" src="{av}" alt="{esc(P["name"])}">' if av
+               else f'<div class="av ph-av">{esc((P["name"] or "?")[0].upper())}</div>')
+    hero = (f'<header class="hd"><div class="who"><div class="avw">{av_html}</div><div><h1>{esc(P["name"])}'
+            f'<span class="badge">{esc(P["title"])}</span></h1><div class="links">{links}</div></div></div>'
+            f'<div class="hs">{stat("Games", "games", len(allg))}{stat("100%", "completed", done_n)}'
+            f'{stat("Achievements", "achievements", n_ach)}{stat("Hours", "hours", tot_h)}</div></header>')
+
+    unlocked = sorted(((x, gg) for gg in allg for x in gg["ach"] if x["unlocked"]), key=lambda t: -ts(t[0]["time"]))
+
+    favs = [f for f in (find(games, r) for r in cfg["favorites"]) if f] or allg[:5]
+    if favs:
+        add("favorites", "Favorite Games", '<div class="g5 pt">' + gcard(favs[0], crown=True)
+            + "".join(gcard(g) for g in favs[1:]) + "</div>")
+    shown = []
+    for ref in cfg["showcase_achievements"]:
+        gk, _, an = ref.partition("|")
+        gg = find(games, gk)
+        x = next((x for x in gg["ach"] if x["name"].lower() == an.strip().lower()), None) if gg else None
+        if x:
+            shown.append((x["name"], x.get("icon_path"), gg["title"]))
+    if not shown:
+        shown = [(x["name"], x.get("icon_path"), gg["title"]) for x, gg in unlocked[:30]]
+    for c in cfg["custom_achievements"]:
+        if c.get("title"):
+            shown.append((c["title"], c.get("icon"), c.get("game", "")))
+    if shown:
+        cells = ""
+        for n, ic, gt in shown:
+            i = img(ic)
+            inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy">' if i else "&#9733;"
+            cells += f'<div class="tp" data-tt="{esc(n)}" data-ts="{esc(gt)}">{inner}</div>'
+        dup = cells + cells
+        add("trophies", "Trophy Showcase",
+            f'<div class="car"><div class="tps"><div class="tps-track">{dup}</div></div></div>')
+    bio = P["bio"].strip()
+    if bio and bio != "Write something about yourself.":
+        add("bio", "Bio", f'<div class="prose">{md(bio)}</div>')
+    st = cfg.get("setup") or {}
+    st_photo = st.get("photo") or ""
+    st_items = st.get("items") or []
+    if img(st_photo):
+        add("setup_photo", "Setup", f'<img class="setimg" src="{img(st_photo)}" alt="Setup">')
+    rec = sorted((g for g in allg if g["last"]), key=lambda g: -ts(g["last"]))[:5]
+    if rec:
+        add("recent", "Recent Games", '<div class="g5">' + "".join(gcard(g, date=True) for g in rec) + "</div>")
+    rv = ""
+    for r in cfg.get("reviews", []):
+        g = find(games, r.get("game", ""))
+        c = img(g["cover"]) if g else img(r.get("cover"))
+        n = max(0, min(5, int(r.get("rating") or 0)))
+        pic = f'<img src="{c}" alt="">' if c else ""
+        rv += (f'<article class="rv">{pic}<div><b>{esc(g["title"] if g else r.get("game", ""))}</b> '
+               f'<span class="muted">{esc(r.get("date", ""))}</span>'
+               f'<div class="stars">{"&#9733;" * n}{"&#9734;" * (5 - n)}</div><h4>{esc(r.get("headline", ""))}</h4>'
+               f'<div class="prose">{md(r.get("text", ""))}</div></div></article>')
+    add("reviews", "Reviews", rv)
+
+    yr = datetime.now().year
+    played = sum(1 for g in allg if ts(g["last"]) > 0 and datetime.fromtimestamp(ts(g["last"])).year == yr)
+    tot_a = sum(g["tot"] for g in allg)
+    mini = lambda v, l: f'<div><b>{v}</b><span>{l}</span></div>'
+    add("year", str(yr), '<div class="ov3">' + mini(played, "Played") + mini(fmt_n(tot_h / len(allg)) if allg else 0, "Avg. hours")
+        + mini(f"{round(100 * n_ach / tot_a) if tot_a else 0}%", "Unlocked") + '</div>'
+        '<button class="sbtn" data-t="games" type="button">Show games</button>')
+    cp = cfg["currently_playing"]
+    g = find(games, cp["game"]) if cp["game"] else None
+    if g:
+        c = img(g["cover"])
+        pct = int(100 * g["un"] / g["tot"]) if g["tot"] else 0
+        tro = f'<div class="muted">{TROPHY} {g["un"]} / {g["tot"]}</div>' if g["tot"] else ""
+        note = f'<div class="muted">{esc(cp.get("note", ""))}</div>' if cp.get("note") else ""
+        pic = f'<img src="{c}" alt="">' if c else ""
+        add("playing", "Currently Playing", f'<div class="cp">{pic}<div><b>{esc(g["title"])}</b>'
+            f'<div class="muted">{CLOCK} {fmt_h(g["hours"])}</div>{tro}{note}</div></div>'
+            + (f'<div class="bar"><i style="width:{pct}%"></i></div>' if g["tot"] else ""))
+    add("setup_list", "Setup", "".join(f'<div class="su"><b>{esc(i.get("value",""))}</b><span class="muted">{esc(i.get("label",""))}</span></div>'
+                                       for i in st_items))
+
+    for i, w in enumerate(cfg["widgets"]):
+        if w.get("type") == "text":
+            add(wid(cfg, i), w.get("title", ""), f'<div class="prose">{md(w.get("text", ""))}</div>' if w.get("text") else "")
+        elif w.get("type") == "gallery":
+            items = [it for it in w.get("items", []) if img(it.get("image"))]
+            add(wid(cfg, i), w.get("title", ""), '<div class="g5 pt">' + "".join(gal(it) for it in items) + "</div>" if items else "")
+
+    for L in cfg.get("lists", []):
+        lid = L.get("id")
+        if not lid:
+            continue
+        title = L.get("title") or "List"
+        desc = (f'<div class="prose muted" style="margin-top:-6px;margin-bottom:14px">'
+                f'{md(L.get("description",""))}</div>') if L.get("description") else ""
+        mode = L.get("mode", "flat")
+        if mode == "tier":
+            tiers = L.get("tiers") or []
+            if not tiers:
+                continue
+            rows = ""
+            for t in tiers:
+                color = t.get("color") or "#8a8a90"
+                tiles = ""
+                for k in t.get("items", []):
+                    gg = find(games, k)
+                    if not gg:
+                        continue
+                    c = img(gg["cover"])
+                    pic = (f'<img src="{c}" alt="{esc(gg["title"])}" loading="lazy">'
+                           if c else f'<div class="ph">{esc(gg["title"])}</div>')
+                    tiles += f'<div class="tier-tile" title="{esc(gg["title"])}">{pic}</div>'
+                rows += (f'<div class="tier-row">'
+                         f'<div class="tier-label" style="--tier-c:{esc(color)}">{esc(t.get("name","?"))}</div>'
+                         f'<div class="tier-items">{tiles or "<span class=muted>empty</span>"}</div>'
+                         f'</div>')
+            add("list:" + lid, title, desc + f'<div class="tier-list">{rows}</div>')
+        elif mode == "ranked":
+            keys = L.get("items") or []
+            if not keys:
+                continue
+            cells = ""
+            idx = 0
+            for k in keys:
+                gg = find(games, k)
+                if not gg:
+                    continue
+                idx += 1
+                cells += (f'<div class="rank-item">'
+                          f'<div class="rank-num">{idx}</div>{gcard(gg)}</div>')
+            add("list:" + lid, title, desc + f'<div class="g5 rank-grid">{cells}</div>')
+        else:
+            keys = L.get("items") or []
+            if not keys:
+                continue
+            cells = "".join(gcard(gg) for gg in (find(games, k) for k in keys) if gg)
+            add("list:" + lid, title, desc + f'<div class="g5">{cells}</div>')
+
+    mm, ss, hid = effective_layout(cfg)
+
+    def place(ids, side):
+        o = ""
+        for b in ids:
+            if b in hid or b not in blocks:
+                continue
+            t, body = blocks[b]
+            o += (f'<div class="sb rv-on"><h3>{esc(t)}</h3>{body}</div>' if side
+                  else f'<section class="rv-on"><h2>{esc(t)}</h2>{body}</section>')
+        return o
+
+    main_html, side_html = place(mm, False), place(ss, True)
+
+    lists_tab_html = ""
+    for L in cfg.get("lists", []):
+        lid = L.get("id")
+        if not lid:
+            continue
+        key = "list:" + lid
+        if key in blocks:
+            t, body = blocks[key]
+            lists_tab_html += f'<section class="rv-on"><h2>{esc(t)}</h2>{body}</section>'
+
+    all_cards = "".join(gcard(g, name=True, attrs=f'data-name="{esc(g["title"].lower())}" data-h="{g["hours"]}" '
+                              f'data-c="{cv(g):.3f}"') for g in allg)
+    games_panel = ('<div class="tools"><input id="q" placeholder="Search games..."><select id="srt">'
+                   '<option value="h">Most played</option><option value="n">Name</option><option value="c">Completion</option>'
+                   f'</select></div><div class="g6" id="allg">{all_cards}</div>')
+
+    ach_rows = "".join(
+        arow(x["name"], x.get("icon_path"), gg["title"], fmt_date(x.get("time")), x["desc"], ts(x.get("time")))
+        for x, gg in unlocked[:500])
+    ach_panel = ('<div class="tools">'
+                 '<select id="achg" aria-label="Sort achievements">'
+                 '<option value="dn">Newest first</option>'
+                 '<option value="do">Oldest first</option>'
+                 '<option value="g">By game</option>'
+                 '<option value="n">By name</option>'
+                 '</select></div>'
+                 f'<div class="achs" id="achgrid">{ach_rows}</div>')
+
+    stats_panel = build_stats(allg, unlocked, n_ach, tot_h, done_n, tot_a)
+
+    tab_buttons = ['<button class="on" data-t="profile" type="button">Profile</button>',
+                   f'<button data-t="games" type="button">Games<sup>{len(allg)}</sup></button>',
+                   f'<button data-t="trophies" type="button">Achievements<sup>{n_ach:,}</sup></button>',
+                   '<button data-t="stats" type="button">Stats</button>']
+    if lists_tab_html:
+        tab_buttons.append(f'<button data-t="lists" type="button">Lists<sup>{len(cfg.get("lists", []))}</sup></button>')
+    tabs = '<nav class="tabs">' + "".join(tab_buttons) + '</nav>'
+
+    lists_panel = f'<div class="panel" data-p="lists" hidden>{lists_tab_html}</div>' if lists_tab_html else ""
+
+    # ---- Wallpaper & dimming ----
+    wp_raw = T.get("wallpaper") or ""
+    wp_is_video = bool(wp_raw) and is_video_path(wp_raw)
+    wp = img(wp_raw) if wp_raw else ""
+    try:
+        dim = max(0, min(100, int(T.get("wallpaper_dim", 65))))
+    except (TypeError, ValueError):
+        dim = 65
+    try:
+        page_op = max(0, min(100, int(T.get("page_opacity", 0))))
+    except (TypeError, ValueError):
+        page_op = 0
+    dim_lo = min(1.0, dim * 0.70 / 100.0)
+    dim_hi = min(1.0, dim * 1.10 / 100.0)
+    overlay_css = f"linear-gradient(rgba(0,0,0,{dim_lo:.3f}),rgba(0,0,0,{dim_hi:.3f}))"
+
+    body_class = ("wpv" if wp_is_video and wp else ("wp" if wp else ""))
+    wp_video_html = (f'<div class="wpbg" aria-hidden="true">'
+                     f'<video autoplay muted loop playsinline preload="auto" src="{wp}"></video>'
+                     f'<div class="wpbg-ov"></div></div>') if (wp_is_video and wp) else ""
+    page_bg = f"color-mix(in srgb,var(--bg) {page_op}%,transparent)" if wp else "var(--bg)"
+    music = img(T["music"])
+    vars_ = (f':root{{--bg:{T["background"]};--card:{T["card"]};--text:{T["text"]};--muted:{T["muted"]};'
+             f'--accent:{T["accent"]};--font:"Inter",{T["font"]};--r:{T.get("radius", 4)}px;--w:{T.get("width", 1160)}px;'
+             f'--line:color-mix(in srgb,{T["text"]} 14%,transparent);--good:#3ddc84;'
+             f'--wp-ov:{overlay_css};--page-bg:{page_bg};'
+             + ((f'--wp:url("{wp}");') if wp and not wp_is_video else "") + "}")
+
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+        '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">'
+        f'<title>{esc(P["name"])} - Shrine</title><style>{vars_}{CSS}</style></head>'
+        f'<body class="{body_class}">{wp_video_html}<div class="page">{hero}{tabs}'
+        f'<div class="panel" data-p="profile"><div class="two{"" if side_html else " one"}"><div>{main_html}</div>'
+        f'{f"<aside>{side_html}</aside>" if side_html else ""}</div></div>'
+        f'<div class="panel" data-p="games" hidden>{games_panel}</div>'
+        f'<div class="panel" data-p="trophies" hidden>{ach_panel}</div>'
+        f'<div class="panel" data-p="stats" hidden>{stats_panel}</div>'
+        f'{lists_panel}'
+        f'</div>'
+        + (f'<audio controls loop src="{music}"></audio>' if music else "")
+        + SCRIPT + (STUDIO_JS if studio else "") + "</body></html>"
+    )
+
+
+def build(cfg, embed=False, dest=None, studio=False):
+    games = finalize(cfg, load_games(cfg))
+    out = Path(cfg["output_dir"])
+    out = out if out.is_absolute() else HERE / out
+    if dest:
+        doc = render(cfg, games, out, True, studio=False)
+        dest.write_text(doc, encoding="utf-8")
+        print(f"Wrote {dest} ({dest.stat().st_size // 1024} KB)")
+        return out
+    shutil.rmtree(out / "assets", ignore_errors=True)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "index.html").write_text(render(cfg, games, out, False, studio=studio), encoding="utf-8")
+    print(f"Built {out / 'index.html'} ({len(games)} games)")
+    return out
+
+
+def games_summary(cfg):
+    games = finalize(cfg, load_games(cfg))
+    return [{"key": g["key"], "title": g["title"], "hours": g["hours"], "done": g["done"]} for g in games.values()]
+
+
+def clean(cfg):
+    for k, o in list(cfg.get("overrides", {}).items()):
+        o = {f: v for f, v in o.items() if v not in ("", None) and not (f == "hide" and v is False)}
+        if o:
+            cfg["overrides"][k] = o
+        else:
+            del cfg["overrides"][k]
+    cfg["stat_overrides"] = {k: v for k, v in cfg.get("stat_overrides", {}).items() if v not in ("", None)}
+    cfg["profile"]["links"] = [l for l in cfg["profile"].get("links", []) if l.get("url")]
+    return cfg
+
+
+def serve_studio():
+    import urllib.parse, traceback
+    cfg = load_cfg()
+    out = build(cfg, studio=True)
+    up = HERE / "uploads"
+
+    class StudioHandler(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=str(out), **kwargs)
+
+        def _json(self, code, payload):
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/api/state":
+                c = load_cfg()
+                mm, ss, hid = effective_layout(c)
+                return self._json(200, {"config": c, "games": games_summary(c), "titles": block_titles(c),
+                                        "layout": {"main": mm, "side": ss, "hidden": hid}})
+            return super().do_GET()
+
+        def do_POST(self):
+            raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            if self.path == "/api/save":
+                try:
+                    saved = save_cfg(clean(json.loads(raw.decode("utf-8"))))
+                    build(saved, studio=True)
+                    return self._json(200, {"ok": True})
+                except Exception as e:
+                    traceback.print_exc()
+                    return self._json(500, {"ok": False, "error": str(e)})
+            if self.path.startswith("/api/upload"):
+                try:
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    name = re.sub(r"[^A-Za-z0-9._-]", "_", q.get("name", ["file"])[0])
+                    up.mkdir(exist_ok=True)
+                    fn = hashlib.md5(raw).hexdigest()[:8] + "_" + name
+                    (up / fn).write_bytes(raw)
+                    return self._json(200, {"path": "uploads/" + fn})
+                except Exception as e:
+                    traceback.print_exc()
+                    return self._json(500, {"ok": False, "error": str(e)})
+            self.send_error(404)
+
+    print("Shrine Studio at http://localhost:8000  (Ctrl+C to stop)")
+    http.server.ThreadingHTTPServer(("127.0.0.1", 8000), StudioHandler).serve_forever()
+
+
+def inspect(cfg):
+    d = lyma_dir(cfg)
+    print("Lymalink dir:", d, "(exists)" if d.exists() else "(NOT FOUND)")
+    for sub in ("Steam", "Emulator"):
+        if (d / sub).is_dir():
+            print(f"  {sub}: {len(list((d / sub).iterdir()))} app folders")
+    con = open_db(cfg)
+    for t, cols in schema(con).items():
+        n = con.execute(f'select count(*) from "{t}"').fetchone()[0]
+        print(f"\n[{t}] {n} rows\n  columns: {', '.join(cols)}")
+        for r in con.execute(f'select * from "{t}" limit 2'):
+            print("  e.g.", {k: (str(v)[:40]) for k, v in dict(r).items()})
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    if cmd == "init":
+        return init()
+    if cmd not in ("inspect", "games", "build", "serve", "export", "publish"):
+        return print(__doc__)
+    cfg = load_cfg()
+    if cmd == "inspect":
+        inspect(cfg)
+    elif cmd == "games":
+        for k, g in finalize(cfg, load_games(cfg)).items():
+            print(f"{k:>12}  {g['hours']:>8,.1f}h  {g['un']}/{g['tot']}  {g['title']}")
+    elif cmd == "build":
+        build(cfg)
+    elif cmd == "export":
+        build(cfg, dest=HERE / "shrine_export.html")
+    elif cmd == "serve":
+        serve_studio()
+    elif cmd == "publish":
+        out = build(cfg)
+        run = lambda *a: subprocess.run(["git", "-C", str(out), *a])
+        run("add", "-A")
+        run("commit", "-m", "Update Shrine " + datetime.now().strftime("%Y-%m-%d %H:%M"))
+        run("push")
+
+
+if __name__ == "__main__":
+    main()
