@@ -6,13 +6,13 @@ Shrine - personal gamer profile generator. Python 3.8+, standard library only.
   python shrine.py inspect    show what's inside lymalink_database + asset folders
   python shrine.py games      list games with the keys you use in profile.json
   python shrine.py build      generate the static site into output_dir
-  python shrine.py serve      build + open studio/preview at http://localhost:8000
+  python shrine.py serve      open the Studio (live preview + editor) at http://localhost:8000
   python shrine.py export     build ONE self-contained shrine_export.html (images embedded)
   python shrine.py update     build + commit + push to GitHub Pages (same as publish; this is what update.bat runs)
   python shrine.py setup URL  one-time: turn this folder into a git repo that pushes to URL
 """
 import base64, functools, hashlib, html, http.server, json, mimetypes, os, re
-import shutil, sqlite3, subprocess, sys, tempfile
+import copy, shutil, sqlite3, subprocess, sys, tempfile, threading
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -26,10 +26,11 @@ esc = html.escape
 DEFAULT = {
     "lymalink_dir": "%APPDATA%/Lymalink",
     "output_dir": "docs",
-    "profile": {"name": "Your Name", "title": "Gamer", "bio": "", "avatar": "", "links": []},
+    "profile": {"name": "Your Name", "title": "Gamer", "bio": "", "avatar": "", "links": [],
+                "frame": {"style": "spin", "shape": "circle", "color": "", "image": ""}},
     "theme": {"background": "#0a0a0b", "card": "#111113", "text": "#f2f2f2", "muted": "#8a8a90", "accent": "#ffffff",
               "wallpaper": "", "wallpaper_dim": 65, "page_opacity": 0, "music": "",
-              "font": "system-ui, -apple-system, 'Segoe UI', sans-serif", "radius": 4, "width": 1160},
+              "font": "system-ui, -apple-system, 'Segoe UI', sans-serif", "radius": 4, "width": 1160, "scale": "auto", "font_name": "", "border_width": 1, "border_color": "", "shadow": "none", "bg_style": "solid"},
     "stat_overrides": {},
     "favorites": [],
     "favorites_config": {"title": "Favorite Games", "columns": 5, "max": 0, "crown_index": 0},
@@ -202,7 +203,41 @@ def resolve_icon(raw_icon, ach_id, ach_name, icon_files, game_base):
     return ""
 
 
-def load_games(cfg):
+GAMES_LOCK, BUILD_LOCK = threading.RLock(), threading.RLock()
+_GC = {"stamp": None, "games": None}
+USED, _HC = set(), {}
+
+
+def _fhash(f):
+    st = f.stat()
+    k = (str(f), st.st_mtime_ns, st.st_size)
+    if k not in _HC:
+        _HC[k] = hashlib.md5(f.read_bytes()).hexdigest()[:12]
+    return _HC[k]
+
+
+def _games_stamp(cfg):
+    d = lyma_dir(cfg)
+    fs = list(d.glob("lymalink_database*")) + list(d.glob("*/lymalink_database*"))
+    parts = [json.dumps(cfg.get("db_mapping") or {}, sort_keys=True)]
+    for f in sorted(fs):
+        try:
+            parts.append(f"{f.name}:{f.stat().st_mtime_ns}:{f.stat().st_size}")
+        except OSError:
+            pass
+    return "|".join(parts)
+
+
+def load_games(cfg, force=False):
+    """Cached: only re-reads Lymalink when its database file changed (or force=True)."""
+    with GAMES_LOCK:
+        stamp = _games_stamp(cfg)
+        if force or _GC["stamp"] != stamp or _GC["games"] is None:
+            _GC["games"], _GC["stamp"] = _load_games_uncached(cfg), stamp
+        return copy.deepcopy(_GC["games"])
+
+
+def _load_games_uncached(cfg):
     con, m, d = open_db(cfg), cfg["db_mapping"], lyma_dir(cfg)
     T = schema(con)
     game_tables = [m["games_table"]] if m.get("games_table") else [
@@ -373,7 +408,7 @@ body.wpv .page{background:var(--page-bg,transparent)}
 .wpbg-ov{position:absolute;inset:0;background:var(--wp-ov,linear-gradient(rgba(0,0,0,.55),rgba(0,0,0,.85)))}
 a{color:inherit;text-decoration:none}
 button{font:inherit;color:inherit;cursor:pointer}
-.page{max-width:var(--w);margin:0 auto;padding:62px 36px 100px;background:var(--bg);min-height:100vh}
+.page{max-width:var(--w);margin:0 auto;padding:62px 36px 100px;background:var(--bg);min-height:calc(100vh / var(--zoom,1));zoom:var(--zoom,1)}
 h1,h2,h3{margin:0}
 h2{font-size:12px;font-weight:700;margin:0 0 14px;letter-spacing:.01em}
 .muted{color:var(--muted);font-size:11px}
@@ -390,10 +425,21 @@ h2{font-size:12px;font-weight:700;margin:0 0 14px;letter-spacing:.01em}
 .panel{animation:fade .4s ease}
 .hd{display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap}
 .who{display:flex;align-items:center;gap:16px;min-width:0}
-.avw{position:relative;flex:none;margin:4px}
-.avw::before{content:"";position:absolute;inset:-3px;border-radius:50%;background:conic-gradient(rgba(255,255,255,.55),rgba(255,255,255,.08) 50%,rgba(255,255,255,.55));
-animation:spin 8s linear infinite;-webkit-mask:radial-gradient(farthest-side,transparent calc(100% - 2px),#000 calc(100% - 1px));mask:radial-gradient(farthest-side,transparent calc(100% - 2px),#000 calc(100% - 1px))}
-.av{width:80px;height:80px;border-radius:50%;object-fit:cover;background:#000;display:block}
+@property --a{syntax:"<angle>";inherits:false;initial-value:0deg}
+@keyframes spinA{to{--a:360deg}}
+@keyframes pulseF{0%,100%{box-shadow:0 0 6px var(--fcc)}50%{box-shadow:0 0 22px var(--fcc)}}
+.avw{--fcc:var(--fc,var(--text));position:relative;flex:none;margin:7px;border-radius:50%}
+.avw.s-rounded{border-radius:24%}.avw.s-square{border-radius:4px}
+.avw::before,.avw::after{content:"";position:absolute;inset:-4px;border-radius:inherit;padding:2px;pointer-events:none;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude}
+.avw::before{background:conic-gradient(from var(--a),var(--fcc),transparent 45%,var(--fcc));animation:spinA 8s linear infinite}
+.avw::after{display:none}
+.avw.f-solid::before{background:var(--fcc);animation:none}
+.avw.f-glow::before{background:var(--fcc);animation:none}.avw.f-glow{animation:pulseF 3s ease-in-out infinite}
+.avw.f-rainbow::before{background:conic-gradient(from var(--a),#ff5f6d,#ffc371,#7bed9f,#70a1ff,#a29bfe,#ff5f6d);animation:spinA 5s linear infinite}
+.avw.f-dual::after{display:block;inset:-9px;background:conic-gradient(from var(--a),var(--fcc),transparent 40%,var(--fcc));animation:spinA 12s linear infinite reverse}
+.avw.f-none::before,.avw.f-none::after,.avw.f-image::before{display:none}
+.frame-img{position:absolute;inset:-22%;width:144%;height:144%;max-width:none;object-fit:contain;pointer-events:none;z-index:2}
+.av{width:80px;height:80px;border-radius:inherit;object-fit:cover;background:#000;display:block}
 .av.ph-av{display:flex;align-items:center;justify-content:center;font-size:1.8rem;font-weight:800}
 h1{font-size:20px;font-weight:700;display:flex;align-items:center;gap:9px;flex-wrap:wrap}
 .badge{font-size:9.5px;font-weight:600;padding:2px 8px;border-radius:3px;color:var(--accent);background:color-mix(in srgb,var(--accent) 12%,transparent);border:1px solid color-mix(in srgb,var(--accent) 28%,transparent)}
@@ -413,13 +459,13 @@ h1{font-size:20px;font-weight:700;display:flex;align-items:center;gap:9px;flex-w
 section{margin-bottom:26px}
 .prose{white-space:pre-wrap;word-break:break-word;color:#cfcfd4;font-size:12px}.prose a{text-decoration:underline}
 .g5,.g6{display:grid;gap:12px}
-.g5{grid-template-columns:repeat(5,minmax(0,1fr))}.g6{grid-template-columns:repeat(6,minmax(0,1fr));gap:18px 12px}
+.g5{grid-template-columns:repeat(var(--cols,5),minmax(0,1fr))}.g6{grid-template-columns:repeat(6,minmax(0,1fr));gap:18px 12px}
 .sb .g5{grid-template-columns:repeat(2,minmax(0,1fr))}
 .g5.pt{padding-top:10px}
 .gw{position:relative;min-width:0;animation:up .6s cubic-bezier(.2,.7,.2,1) both}
 .g5 .gw:nth-child(2){animation-delay:.07s}.g5 .gw:nth-child(3){animation-delay:.14s}.g5 .gw:nth-child(4){animation-delay:.21s}
 .g5 .gw:nth-child(5){animation-delay:.28s}.g6 .gw:nth-child(n+7){animation-delay:.3s}
-.gc{position:relative;aspect-ratio:3/4;background:#000;border:1px solid color-mix(in srgb,var(--text) 16%,transparent);border-radius:var(--r);overflow:hidden;
+.gc{position:relative;aspect-ratio:3/4;background:#000;border:var(--bw,1px) solid var(--bd,color-mix(in srgb,var(--text) 16%,transparent));border-radius:var(--r);overflow:hidden;
 transition:transform .3s cubic-bezier(.2,.7,.2,1),box-shadow .3s,border-color .3s}
 .gc.sq{aspect-ratio:1}
 .gc img{width:100%;height:100%;object-fit:cover;display:block;transition:transform .6s cubic-bezier(.2,.7,.2,1)}
@@ -445,7 +491,7 @@ z-index:5;animation:glow 2.8s ease-in-out infinite;transition:transform .3s cubi
 .car{position:relative}
 .tps{overflow:hidden;padding:8px 0 6px}
 .tps-track{display:flex;width:max-content;will-change:transform}
-.tp{flex:none;width:54px;height:54px;margin-right:6px;border:1px solid color-mix(in srgb,var(--text) 16%,transparent);border-radius:5px;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;color:var(--muted);position:relative;
+.tp{flex:none;width:54px;height:54px;margin-right:6px;border:var(--bw,1px) solid var(--bd,color-mix(in srgb,var(--text) 16%,transparent));border-radius:5px;background:#000;overflow:hidden;display:flex;align-items:center;justify-content:center;color:var(--muted);position:relative;
 transition:transform .25s cubic-bezier(.2,.7,.2,1),box-shadow .25s,border-color .25s}
 .tp:hover{transform:translateY(-4px) scale(1.12);box-shadow:0 10px 24px rgba(0,0,0,.7);border-color:rgba(255,255,255,.55);z-index:3}
 .tp img{width:100%;height:100%;object-fit:cover;pointer-events:none;-webkit-user-drag:none}
@@ -556,7 +602,15 @@ html{scrollbar-color:color-mix(in srgb,var(--text) 20%,transparent) transparent;
 .studio-body::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border:2px solid transparent;background-clip:padding-box}
 .studio-body::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.3);background-clip:padding-box}
 
-@media(max-width:900px){.two{grid-template-columns:1fr;gap:20px}.g5{grid-template-columns:repeat(3,minmax(0,1fr))}.g6{grid-template-columns:repeat(3,minmax(0,1fr))}.hs{width:100%}}
+img,video{max-width:100%}
+.gc,.a,.tp,.tier-row{box-shadow:var(--sh,none)}
+body.bgs-gradient .page{background-image:radial-gradient(900px 500px at 10% -10%,color-mix(in srgb,var(--accent) 16%,transparent),transparent 60%),radial-gradient(700px 400px at 100% 0,color-mix(in srgb,var(--accent) 10%,transparent),transparent 60%)}
+body.bgs-grid .page{background-image:linear-gradient(color-mix(in srgb,var(--text) 5%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--text) 5%,transparent) 1px,transparent 1px);background-size:28px 28px}
+body.bgs-dots .page{background-image:radial-gradient(color-mix(in srgb,var(--text) 10%,transparent) 1px,transparent 1px);background-size:18px 18px}
+body.bgs-scan .page{background-image:repeating-linear-gradient(0deg,rgba(255,255,255,.03) 0 1px,transparent 1px 3px)}
+@media(max-aspect-ratio:1/1){.wpbg video,.wpbg img{min-width:0;min-height:0;width:100%;height:auto;top:0;transform:translateX(-50%)}}
+@media(max-width:900px){.two{grid-template-columns:1fr;gap:20px}.g5{--cols:3!important}.g6{grid-template-columns:repeat(3,minmax(0,1fr))}.hs{width:100%;justify-content:space-between}.hs div{padding:0 8px}.page{padding:36px 18px 80px}}
+@media(max-width:560px){.hd{flex-direction:column;align-items:flex-start;gap:16px}.g6{grid-template-columns:repeat(2,minmax(0,1fr))}.page{padding:24px 14px 70px}h1{font-size:18px}.setimg{max-height:300px;object-fit:cover}.tabs{justify-content:flex-start}.achs{grid-template-columns:1fr}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}.js .rv-on:not(.in){opacity:1!important;transform:none!important}}
 
 .studio-btn{position:fixed;right:18px;bottom:18px;z-index:60;background:var(--accent);color:#090a0f;
@@ -595,28 +649,17 @@ padding:10px;display:grid;gap:8px;min-width:0}
 """
 
 STUDIO_JS = r"""
-<button class="studio-btn" id="studioToggle" type="button">Customize</button>
-<aside class="studio-drawer" id="studioDrawer" aria-label="Shrine Customizer">
-  <div class="studio-top"><strong>Shrine Customizer</strong><button class="btn" id="studioClose" type="button">Close</button></div>
-  <div class="studio-tabs" id="studioTabs">
-    <button type="button" class="active" data-tab="profile">Profile</button><button type="button" data-tab="theme">Theme</button>
-    <button type="button" data-tab="layout">Layout</button><button type="button" data-tab="games">Games</button>
-    <button type="button" data-tab="lists">Lists</button><button type="button" data-tab="widgets">Widgets</button>
-  </div>
-  <div class="studio-body" id="studioBody"></div>
-  <div class="studio-foot"><span class="studio-status" id="studioStatus"></span><button class="btn pri" id="studioSave" type="button">Save &amp; Rebuild</button></div>
-</aside>
 <script>
 (()=>{
 const $=s=>document.querySelector(s),D=$("#studioDrawer"),B=$("#studioBody"),S=$("#studioStatus"),SEP="\u00a6";
-let cfg=null,G=[],TT={},tab="profile",sel="";
+let cfg=null,G=[],TT={},tab="profile",sel="",DEF={},ASSETS=null;
 const E=v=>String(v??"").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
 const get=(o,p)=>p.split(SEP).reduce((a,k)=>a==null?a:a[k],o);
 const put=(o,p,v)=>{const k=p.split(SEP);let c=o;k.slice(0,-1).forEach(x=>{if(c[x]==null||typeof c[x]!=="object")c[x]={};c=c[x]});c[k[k.length-1]]=v};
 const P=(...a)=>a.join(SEP);
 const F=(l,p,t="text",ph="")=>`<label class="fld">${l}<input type="${t}" data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="${E(ph)}"${t==="color"?' style="height:34px;padding:2px"':""}></label>`;
 const TA=(l,p)=>`<label class="fld">${l}<textarea data-p="${E(p)}">${E(get(cfg,p))}</textarea></label>`;
-const IM=(l,p)=>`<div class="fld">${l}<div class="upl"><input data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="path, URL or upload"><label class="btn">Upload<input type="file" accept="image/*,audio/*,video/*" hidden data-up="${E(p)}"></label></div></div>`;
+const IM=(l,p)=>`<div class="fld">${l}<div class="upl">${thumb(get(cfg,p))}<input data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="path, URL or upload"><button class="btn" type="button" data-act="browse" data-a="${E(p)}">Browse</button><label class="btn">Upload<input type="file" accept="image/*,audio/*,video/*" hidden data-up="${E(p)}"></label></div></div>`;
 const btn=(t,a,x="")=>`<button class="btn" type="button" data-act="${a}" data-a="${E(x)}">${t}</button>`;
 const arr=v=>Array.isArray(v)?v:[];
 const gAll=(cur,lib)=>{
@@ -629,13 +672,28 @@ const gAll=(cur,lib)=>{
 const listTitle=k=>{const g=G.find(x=>x.key===k)||arr(cfg.custom_games).find(x=>"custom:"+x.title===k);return g?g.title:k};
 const tri=(l,p)=>{const v=get(cfg,p);return `<label class="fld">${l}<select data-p="${E(p)}" data-tri="1"><option value="">Auto (from Lymalink)</option><option value="true"${v===true?" selected":""}>Yes</option><option value="false"${v===false?" selected":""}>No</option></select></label>`};
 const chk=(l,p)=>`<label class="fld"><span><input type="checkbox" data-p="${E(p)}"${get(cfg,p)?" checked":""}> ${l}</span></label>`;
-const PRE={black:{background:"#0a0a0b",card:"#111113",text:"#f2f2f2",muted:"#8a8a90",accent:"#ffffff"},midnight:{background:"#0a0c14",card:"#10131d",text:"#e9edf7",muted:"#8791aa",accent:"#7c9cff"},crimson:{background:"#0b0809",card:"#141011",text:"#f4eeee",muted:"#9a8a8d",accent:"#e5484d"},light:{background:"#f6f6f7",card:"#ffffff",text:"#141416",muted:"#6b6b73",accent:"#111111"}};
+const R=(l,p,a,b,st=1)=>{const v=get(cfg,p);return `<label class="fld">${l}<span class="rng"><input type="range" min="${a}" max="${b}" step="${st}" data-p="${E(p)}" value="${E(v===""||v==null?a:v)}"><output>${E(v??"")}</output></span></label>`};
+const O=(l,p,a)=>{const v=String(get(cfg,p)||a[0][0]);return `<label class="fld">${l}<select data-p="${E(p)}">${a.map(x=>`<option value="${x[0]}"${x[0]===v?" selected":""}>${x[1]}</option>`).join("")}</select></label>`};
+const thumb=v=>{v=String(v||"");if(!v)return"";const s=/^(https?:|data:)/.test(v)?v:/^uploads\//.test(v)?"/"+v:"";return s&&!/\.(webm|mp4|ogv|mov|m4v|mp3|wav|ogg)(\?|$)/i.test(s)?`<img class="thumb" src="${E(s)}" alt="">`:""};
+const FONTS=[["","Default (Inter)"],["Space Grotesk","Space Grotesk"],["DM Sans","DM Sans"],["Rajdhani","Rajdhani"],["Chakra Petch","Chakra Petch"],["JetBrains Mono","JetBrains Mono"],["Nunito","Nunito"],["Quicksand","Quicksand"],["Playfair Display","Playfair Display"],["Cinzel","Cinzel"],["Oswald","Oswald"],["Lora","Lora"]];
+const PRE={
+reference:{label:"Reference",background:"#0a0a0b",card:"#111113",text:"#f2f2f2",muted:"#8a8a90",accent:"#ffffff",font_name:"",radius:4,border_width:1,border_color:"",shadow:"none",bg_style:"solid"},
+midnight:{label:"Midnight",background:"#0a0c14",card:"#10131d",text:"#e9edf7",muted:"#8791aa",accent:"#7c9cff",font_name:"Space Grotesk",radius:10,border_width:1,border_color:"",shadow:"soft",bg_style:"gradient"},
+crimson:{label:"Crimson",background:"#0b0809",card:"#141011",text:"#f4eeee",muted:"#9a8a8d",accent:"#e5484d",font_name:"Rajdhani",radius:2,border_width:1,border_color:"#3a1a1c",shadow:"glow",bg_style:"gradient"},
+neon:{label:"Neon",background:"#07070d",card:"#0d0d18",text:"#e6f7ff",muted:"#7a8aa0",accent:"#00f0ff",font_name:"Chakra Petch",radius:0,border_width:1,border_color:"#00f0ff",shadow:"glow",bg_style:"grid"},
+paper:{label:"Paper",background:"#f5f4f0",card:"#ffffff",text:"#1a1a1c",muted:"#6b6b73",accent:"#2b59ff",font_name:"DM Sans",radius:12,border_width:1,border_color:"#d9d7cf",shadow:"soft",bg_style:"solid"},
+forest:{label:"Forest",background:"#0b100d",card:"#111a14",text:"#e6f2ea",muted:"#7f9a89",accent:"#6ee7a0",font_name:"Nunito",radius:14,border_width:1,border_color:"",shadow:"soft",bg_style:"dots"},
+terminal:{label:"Terminal",background:"#050805",card:"#0a120a",text:"#b6ffb6",muted:"#5f8f5f",accent:"#39ff6a",font_name:"JetBrains Mono",radius:0,border_width:1,border_color:"#1d4d1d",shadow:"none",bg_style:"scan"},
+sakura:{label:"Sakura",background:"#140d12",card:"#1d121a",text:"#fbeaf2",muted:"#a88a99",accent:"#ff8fb8",font_name:"Quicksand",radius:18,border_width:1,border_color:"",shadow:"glow",bg_style:"gradient"}};
 
 const T={
 profile:()=>{
   const max=Math.max(0,Number((cfg.favorites_config||{}).max)||0);
   const crownIdx=Number((cfg.favorites_config||{}).crown_index)||0;
   return `${F("Display name",P("profile","name"))}${F("Title badge",P("profile","title"))}${TA("Bio",P("profile","bio"))}${IM("Avatar",P("profile","avatar"))}
+<b>Avatar frame</b>
+<div class="row2">${O("Style",P("profile","frame","style"),[["spin","Spinning ring"],["solid","Solid ring"],["glow","Pulsing glow"],["rainbow","Rainbow"],["dual","Double ring"],["none","No ring"],["image","Image frame only"]])}${O("Shape",P("profile","frame","shape"),[["circle","Circle"],["rounded","Rounded square"],["square","Square"]])}</div>
+${F("Ring color (blank = theme text color)",P("profile","frame","color"),"color")}${IM("Frame image (transparent PNG drawn over the avatar)",P("profile","frame","image"))}
 <b>Links</b>${arr(cfg.profile.links).map((l,i)=>`<div class="mini-card"><div class="row2">${F("Label",P("profile","links",i,"label"))}${F("URL",P("profile","links",i,"url"))}</div>${btn("Remove","dl",i)}</div>`).join("")}${btn("+ Link","al")}
 <b>Header stats</b><div class="muted">Leave blank for automatic.</div><div class="row2">${F("Games",P("stat_overrides","games"))}${F("100%",P("stat_overrides","completed"))}${F("Achievements",P("stat_overrides","achievements"))}${F("Hours",P("stat_overrides","hours"))}</div>
 <b>Currently playing</b><label class="fld">Game<select data-p="${P("currently_playing","game")}"><option value="">None</option>${gAll(cfg.currently_playing.game)}</select></label>${F("Note",P("currently_playing","note"))}
@@ -654,23 +712,25 @@ ${arr(cfg.favorites).map((f,i)=>`<div class="lrow"${i===crownIdx?' style="border
 <b>Widget counts</b>
 <div class="row2">${F("Recent games shown",P("widget_config","recent_count"),"number")}${F("Trophies shown in carousel",P("widget_config","trophy_count"),"number")}</div>`;
 },
-theme:()=>`<b>Presets</b><div class="row2">${Object.keys(PRE).map(n=>btn(n[0].toUpperCase()+n.slice(1),"pre",n)).join("")}</div>
+theme:()=>`<b>Presets</b><div class="presets">${Object.keys(PRE).map(n=>{const p=PRE[n];return `<button type="button" class="pre" data-act="pre" data-a="${n}" style="background:${p.background};color:${p.text};border-color:${p.border_color||p.accent};border-radius:${Math.min(p.radius,14)}px"><span class="sw" style="background:${p.accent}"></span>${p.label}</button>`}).join("")}</div>${btn("Reset all theme settings","rt")}
 <div class="row2">${F("Background",P("theme","background"),"color")}${F("Cards",P("theme","card"),"color")}${F("Text",P("theme","text"),"color")}${F("Accent",P("theme","accent"),"color")}</div>
-${F("Muted text",P("theme","muted"),"color")}${F("Font family",P("theme","font"))}<div class="row2">${F("Corner radius (px)",P("theme","radius"),"number")}${F("Page width (px)",P("theme","width"),"number")}</div>
+${F("Muted text",P("theme","muted"),"color")}<b>Typography and style</b>${O("Font",P("theme","font_name"),FONTS)}${F("Or any Google Font name",P("theme","font_name"),"text","e.g. Space Grotesk")}<div class="row2">${R("Border width",P("theme","border_width"),0,6)}${F("Border color (blank = auto)",P("theme","border_color"),"color")}</div><div class="row2">${O("Shadow",P("theme","shadow"),[["none","None"],["soft","Soft"],["glow","Accent glow"],["hard","Hard offset"]])}${O("Background",P("theme","bg_style"),[["solid","Solid"],["gradient","Soft gradient"],["grid","Grid"],["dots","Dots"],["scan","Scanlines"]])}</div><div class="row2">${R("Corner radius (px)",P("theme","radius"),0,32)}${R("Page width (px)",P("theme","width"),800,2400,20)}</div><div class="row2">${O("Screen scale",P("theme","scale"),[["auto","Auto (fits your monitor)"],["75","75%"],["90","90%"],["100","100%"],["110","110%"],["125","125%"],["150","150%"],["175","175%"],["200","200%"]])}</div>
 <b>Wallpaper</b>
 ${IM("Wallpaper — image, animated gif, or video (webm/mp4)",P("theme","wallpaper"))}
 <div class="muted" style="margin-top:-4px">GIFs and images become the page background. WebM / MP4 videos autoplay muted and loop behind the whole page.</div>
-<div class="row2">${F("Wallpaper dimming (0-100, higher = darker)",P("theme","wallpaper_dim"),"number")}${F("Center page opacity (0-100)",P("theme","page_opacity"),"number")}</div>
+<div class="row2">${R("Wallpaper dimming",P("theme","wallpaper_dim"),0,100)}${R("Center page opacity",P("theme","page_opacity"),0,100)}</div>
 <div class="muted" style="margin-top:-4px"><b>Dimming</b> darkens the wallpaper overlay. <b>Center page opacity</b>: 0 = wallpaper shows through the content column, 100 = solid column (works for image, gif, and video wallpapers).</div>
 ${IM("Background music",P("theme","music"))}`,
-layout:()=>{const L=cfg.layout||{},row=(k,i,id,ops)=>`<div class="lrow"><span>${E(TT[id]||id)}</span><span class="acts">${ops.map(o=>btn(o[0],"ly",`${k},${i},${o[1]}`)).join("")}</span></div>`;
-const col=(k,n)=>`<b>${n}</b>`+(arr(L[k]).map((id,i)=>row(k,i,id,[["↑","up"],["↓","down"],[k==="main"?"→ Side":"← Main","move"],["Hide","hide"]])).join("")||'<div class="muted">Empty</div>');
-return `<div class="muted">Reorder sections, move them between columns, or hide them.</div>${col("main","Main column")}${col("side","Right column")}<b>Hidden</b>`+(arr(L.hidden).map((id,i)=>row("hidden",i,id,[["Show","show"]])).join("")||'<div class="muted">Nothing hidden</div>')},
+layout:()=>{const L=cfg.layout||(cfg.layout={main:[],side:[],hidden:[]});["main","side","hidden"].forEach(k=>{if(!Array.isArray(L[k]))L[k]=[]});
+ const zone=(k,n)=>`<div class="zone" data-l="${k}"><div class="zt">${n}</div>${L[k].map((id,i)=>`<div class="chip" draggable="true" data-l="${k}" data-i="${i}"><span class="grip">\u283f</span>${E(TT[id]||id)}</div>`).join("")||'<div class="muted zh">Drop sections here</div>'}</div>`;
+ return `<div class="muted">Drag sections to reorder them, or drop them into another column. Drop on <b>Hidden</b> to hide a section.</div><div class="lay"><div class="zwrap">${zone("main","Main column")}${zone("side","Side column")}</div>${zone("hidden","Hidden")}</div>${btn("Reset layout to default","lyreset")}`},
 games:()=>{const g=G.find(x=>x.key===sel);
-return `<div class="mini-card"><strong>Edit a library game</strong><input id="gf" placeholder="Filter..."><select id="gsel" size="7">${G.filter(x=>!x.key.startsWith("custom:")).map(x=>`<option value="${E(x.key)}"${x.key===sel?" selected":""}>${E(x.title)}</option>`).join("")}</select></div>`
-+(g?`<div class="mini-card"><strong>${E(g.title)}</strong>${F("Title",P("overrides",sel,"title"),"text",g.title)}${F("Hours",P("overrides",sel,"hours"),"number",g.hours)}${IM("Cover art",P("overrides",sel,"cover"))}${tri("100% completed",P("overrides",sel,"completed"))}${chk("Hide from profile",P("overrides",sel,"hide"))}${btn("Reset to Lymalink","rs")}<div class="muted">Anything you set here is locked: Lymalink syncs never overwrite it.</div></div>`:'<div class="muted">Pick a game, or hover a poster on the page and click the pencil.</div>')
+return `<div class="mini-card" data-keep="1"><strong>Edit a library game</strong><input id="gf" placeholder="Filter..."><select id="gsel" size="7">${G.filter(x=>!x.key.startsWith("custom:")).map(x=>`<option value="${E(x.key)}"${x.key===sel?" selected":""}>${E(x.title)}</option>`).join("")}</select></div>`
++(g?`<div class="mini-card" data-open="1"><strong>${E(g.title)}</strong>${F("Title",P("overrides",sel,"title"),"text",g.title)}${F("Hours",P("overrides",sel,"hours"),"number",g.hours)}${IM("Cover art",P("overrides",sel,"cover"))}${tri("100% completed",P("overrides",sel,"completed"))}${chk("Hide from profile",P("overrides",sel,"hide"))}${btn("Reset to Lymalink","rs")}<div class="muted">Anything you set here is locked: Lymalink syncs never overwrite it.</div></div>`:'<div class="muted">Pick a game, or hover a poster on the page and click the pencil.</div>')
 +`<b id="customGamesSection">Custom games</b><div class="muted" style="margin-top:-6px;margin-bottom:4px">Custom games show up in the library, favorites, and lists.</div>`
 +arr(cfg.custom_games).map((c,i)=>`<div class="mini-card" data-cg="${i}">${F("Title",P("custom_games",i,"title"))}<div class="row2">${F("Hours",P("custom_games",i,"hours"),"number")}${F("Source",P("custom_games",i,"source"))}</div>${IM("Cover art",P("custom_games",i,"cover"))}${chk("100% completed",P("custom_games",i,"completed"))}${btn("Remove","dc",i)}</div>`).join("")+btn("+ Custom game","ac")},
+assets:()=>{if(!ASSETS){loadAssets().then(draw);return '<div class="muted">Loading...</div>'}const used=JSON.stringify(cfg);
+ return `<div class="adrop">Drop files here, or <label class="btn">Choose files<input type="file" multiple hidden data-multi="1"></label></div><div class="muted">Everything you have uploaded. Use the Browse button on any image field to reuse a file. Identical files are only stored once.</div><div class="agrid">${ASSETS.map(a=>assetCard(a,used,false)).join("")||'<div class="muted">No uploads yet</div>'}</div>`},
 lists:()=>{
   return `<div class="muted" style="margin-bottom:8px">Three modes: <b>Flat</b> (grid), <b>Ranked</b> (#1, #2, ...), <b>Tier list</b> (S/A/B rows with custom colors). Every list also appears in the <b>Lists</b> tab on the public site.</div>`
   + arr(cfg.lists).map((L,li)=>{
@@ -716,6 +776,8 @@ widgets:()=>`<b>Widgets</b>`+arr(cfg.widgets).map((w,wi)=>w.type==="text"?`<div 
 const nid=()=>"w"+Date.now().toString(36);
 const nLid=()=>"L"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 const A={
+rt(){Object.assign(cfg.theme,DEF.theme||{});pushTheme()},lyreset(){cfg.layout={main:[],side:[],hidden:[]};relayout=true},
+browse(p){openPicker(p)},adel(path){if(!confirm("Delete this file? Anything using it will show a broken image."))return;fetch("/api/asset-delete?name="+encodeURIComponent(path.replace("uploads/","")),{method:"POST"}).then(()=>{ASSETS=null;draw()})},
 al(){if(!cfg.profile)cfg.profile={};if(!Array.isArray(cfg.profile.links))cfg.profile.links=[];cfg.profile.links.push({label:"Link",url:"https://"})},dl(i){arr(cfg.profile.links).splice(+i,1)},
 fa(){
   const v=$("#favAdd").value;if(!v)return;
@@ -727,7 +789,7 @@ fa(){
   cfg.favorites.push(v);
 },
 fv(a){const[i,d]=a.split(","),f=arr(cfg.favorites),n=+i;if(d==="x")f.splice(n,1);else{const m=n+ +d;if(m>=0&&m<f.length)[f[n],f[m]]=[f[m],f[n]]}},
-pre(n){Object.assign(cfg.theme,PRE[n])},
+pre(n){const o=Object.assign({},PRE[n]);delete o.label;Object.assign(cfg.theme,o);pushTheme()},
 ly(a){const[l,i,op]=a.split(","),n=+i,L=cfg.layout;if(!L)return;if(!Array.isArray(L[l]))L[l]=[];const arr2=L[l];
 if(op==="up"&&n>0)[arr2[n-1],arr2[n]]=[arr2[n],arr2[n-1]];else if(op==="down"&&n<arr2.length-1)[arr2[n+1],arr2[n]]=[arr2[n],arr2[n+1]];
 else if(op==="move"){const dest=l==="main"?"side":"main";if(!Array.isArray(L[dest]))L[dest]=[];L[dest].push(arr2.splice(n,1)[0])}else if(op==="hide"){if(!Array.isArray(L.hidden))L.hidden=[];L.hidden.push(arr2.splice(n,1)[0])}else if(op==="show"){if(!Array.isArray(L.main))L.main=[];L.main.push(arr2.splice(n,1)[0])}},
@@ -780,9 +842,10 @@ function draw(){if(!cfg)return;const y=B.scrollTop;
   document.querySelectorAll("#studioTabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
   B.querySelectorAll("[data-p]").forEach(el=>el.oninput=()=>{
     let v=el.type==="checkbox"?el.checked:el.value;
-    if(el.type==="number")v=v===""?"":+v;
+    if(el.type==="number"||el.type==="range")v=v===""?"":+v;
     if(el.dataset.tri)v=v==="true"?true:v==="false"?false:"";
-    put(cfg,el.dataset.p,v);
+    pushHist(el.dataset.p);put(cfg,el.dataset.p,v);{const pp=el.dataset.p.split(SEP);if(pp[0]==="theme"&&LIVE.has(pp[1])){pushTheme();queueSave(false)}else queueSave(true)}
+    if(el.type==="range"&&el.nextElementSibling)el.nextElementSibling.textContent=el.value;
     const parts=el.dataset.p.split(SEP);
     if(parts[0]==="lists" && parts[2]==="side"){
       const L=cfg.lists[+parts[1]];if(L){const lid="list:"+L.id;
@@ -795,43 +858,198 @@ function draw(){if(!cfg)return;const y=B.scrollTop;
     }
     if(parts[parts.length-1]==="mode"||parts[parts.length-1]==="crown_index")draw();
   });
-  B.querySelectorAll("[data-up]").forEach(el=>el.onchange=async()=>{const f=el.files[0];if(!f)return;S.textContent="Uploading...";
-    try{const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f}),j=await r.json();put(cfg,el.dataset.up,j.path);S.textContent="Uploaded";draw()}
-    catch(err){S.textContent="Upload failed: "+err.message}});
+  B.querySelectorAll("[data-up]").forEach(el=>el.onchange=()=>{const f=el.files[0];if(f)upload(f,el.dataset.up)});
+  B.querySelectorAll(".upl").forEach(box=>{box.ondragover=e=>{e.preventDefault();box.classList.add("drag")};box.ondragleave=()=>box.classList.remove("drag");
+    box.ondrop=e=>{e.preventDefault();box.classList.remove("drag");const f=e.dataTransfer.files[0],i=box.querySelector("[data-p]");if(f&&i)upload(f,i.dataset.p)}});
+  fold();cardify();addTools();resetBtns();assetDrop();if(tab==="layout")bindDnD();
   const gs=$("#gsel");if(gs){gs.onchange=()=>{sel=gs.value;draw()};const gf=$("#gf");gf.oninput=()=>{const v=gf.value.toLowerCase();[...gs.options].forEach(o=>o.hidden=!o.text.toLowerCase().includes(v))}}
   B.scrollTop=y;
 }
+const NOHIST=new Set(["browse","adel"]),ADD=new Set(["al","ac","ag","at","atr","ar","nl","ai","atier"]);
 B.onclick=e=>{
   const b=e.target.closest("[data-act]");if(!b)return;
-  const row=b.closest(".lrow");
-  const selEl=row?row.querySelector("select"):null;
-  A[b.dataset.act](b.dataset.a, selEl?selEl.value:"");
-  draw();
+  const act=b.dataset.act,row=b.closest(".lrow"),selEl=row?row.querySelector("select"):null;
+  if(NOHIST.has(act)){A[act](b.dataset.a);return}
+  const before=new Set([...B.querySelectorAll("details.cd")].map(x=>x.dataset.k));
+  pushHist("a"+Math.random());
+  A[act](b.dataset.a, selEl?selEl.value:"");
+  draw();queueSave();
+  if(ADD.has(act)){const nw=[...B.querySelectorAll("details.cd")].find(x=>!before.has(x.dataset.k));if(nw){nw.open=true;nw.scrollIntoView({block:"center",behavior:"smooth"})}}
 };
 async function load(){if(cfg)return;const j=await (await fetch("/api/state")).json();
-  cfg=j.config;G=j.games;TT=j.titles;cfg.layout=j.layout||{main:[],side:[],hidden:[]};
+  cfg=j.config;G=j.games;TT=j.titles;DEF=j.defaults||{};cfg.layout=j.layout||{main:[],side:[],hidden:[]};
   if(!Array.isArray(cfg.widgets))cfg.widgets=[];cfg.widgets.forEach((w,i)=>w.id=w.id||"w"+i);
   if(!Array.isArray(cfg.favorites))cfg.favorites=[];
   if(!Array.isArray(cfg.lists))cfg.lists=[];
   cfg.lists.forEach(L=>{if(!L.id)L.id=nLid();if(!Array.isArray(L.items))L.items=[];if(!Array.isArray(L.tiers))L.tiers=[];if(!L.mode)L.mode="flat"});
   cfg.favorites=cfg.favorites.map(r=>{const g=G.find(x=>x.key===r||x.title.toLowerCase()===String(r).toLowerCase());return g?g.key:r});
 }
-async function open(t){await load();D.classList.add("open");if(t)tab=t;draw()}
-$("#studioToggle").onclick=()=>open();$("#studioClose").onclick=()=>D.classList.remove("open");
-document.querySelectorAll("#studioTabs button").forEach(b=>b.onclick=()=>{tab=b.dataset.tab;draw()});
-document.addEventListener("click",e=>{const b=e.target.closest(".edit");if(!b)return;e.preventDefault();e.stopPropagation();
-const k=b.dataset.key;
-if(k && k.startsWith("custom:")){sel="";open("games").then(()=>{const el=document.getElementById("customGamesSection");
-if(el){el.scrollIntoView({behavior:"smooth",block:"start"});el.classList.remove("flash");void el.offsetWidth;el.classList.add("flash")}})}
-else {sel=k||"";open("games")}},true);
-$("#studioSave").onclick=async()=>{S.textContent="Saving...";
-try{const r=await fetch("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(cfg)});
-const j=await r.json();
-if(j.ok){S.textContent="Saved!";setTimeout(()=>location.reload(),250)}else{S.textContent="Error: "+(j.error||"unknown")}}
-catch(err){S.textContent="Save failed: "+err.message}};
+document.querySelectorAll("#studioTabs button").forEach(b=>b.onclick=()=>{tab=b.dataset.tab;localStorage.setItem("shrineStudioTab",tab);draw()});
+
+const pv=$("#pv");let st=null,saving=false,dirty=false,needReload=false,relayout=false;
+const closed=new Set(JSON.parse(localStorage.getItem("shrineClosed")||"[]"));
+function fold(){let det=null;[...B.children].forEach(k=>{if(k.tagName==="B"){const key=tab+":"+k.textContent.trim();det=document.createElement("details");det.className="grp";det.open=!closed.has(key);
+  if(k.id)det.id=k.id;const sm=document.createElement("summary");sm.textContent=k.textContent;det.appendChild(sm);
+  det.ontoggle=()=>{det.open?closed.delete(key):closed.add(key);localStorage.setItem("shrineClosed",JSON.stringify([...closed]))};B.replaceChild(det,k)}else if(det)det.appendChild(k)})}
+const LIVE=new Set(["background","card","text","muted","accent","radius","width","scale","border_width","border_color"]);
+const openC=new Set(JSON.parse(localStorage.getItem("shrineOpenCards")||"[]"));
+const undo=[],redo=[];let lastK="",lastT=0,pickPath="";
+function pushTheme(){try{pv.contentWindow.postMessage({shrineTheme:cfg.theme},"*")}catch(e){}}
+function updUR(){$("#undoBtn").disabled=!undo.length;$("#redoBtn").disabled=!redo.length}
+function pushHist(k){const n=Date.now();if(k===lastK&&n-lastT<1500){lastT=n;return}lastK=k;lastT=n;undo.push(JSON.stringify(cfg));if(undo.length>150)undo.shift();redo.length=0;updUR()}
+function doUndo(){if(!undo.length)return;redo.push(JSON.stringify(cfg));cfg=JSON.parse(undo.pop());lastK="";draw();pushTheme();queueSave(true);updUR()}
+function doRedo(){if(!redo.length)return;undo.push(JSON.stringify(cfg));cfg=JSON.parse(redo.pop());lastK="";draw();pushTheme();queueSave(true);updUR()}
+$("#undoBtn").onclick=doUndo;$("#redoBtn").onclick=doRedo;
+addEventListener("keydown",e=>{if(!(e.ctrlKey||e.metaKey))return;const t=e.target,txt=t&&(t.tagName==="TEXTAREA"||(t.tagName==="INPUT"&&/^(text|number|search|url)$/.test(t.type||"text")));
+  if(txt)return;const k=e.key.toLowerCase();if(k==="z"&&!e.shiftKey){e.preventDefault();doUndo()}else if(k==="y"||(k==="z"&&e.shiftKey)){e.preventDefault();doRedo()}});
+async function uploadRaw(f){const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f});return (await r.json()).path}
+async function upload(f,path){S.className="studio-status";S.textContent="Uploading...";
+  try{const pth=await uploadRaw(f);pushHist("up"+path);put(cfg,path,pth);ASSETS=null;draw();queueSave()}
+  catch(err){S.className="studio-status bad";S.textContent="Upload failed: "+err.message}}
+async function loadAssets(){ASSETS=(await (await fetch("/api/assets")).json()).files||[]}
+const assetCard=(a,used,pick)=>{const n=used.split(a.path).length-1,nm=a.name.replace(/^[0-9a-f]{8}_/,""),kb=a.size>1048576?(a.size/1048576).toFixed(1)+" MB":Math.max(1,Math.round(a.size/1024))+" KB";
+  const pr=a.kind==="image"?`<img src="/${E(a.path)}" loading="lazy" alt="">`:a.kind==="video"?`<video src="/${E(a.path)}" muted preload="metadata"></video>`:`<div class="aico">${a.kind==="audio"?"\u266a":"\u25a1"}</div>`;
+  return `<div class="asset" data-path="${E(a.path)}" title="${E(nm)}">${pr}<div class="an">${E(nm)}</div><div class="am">${kb} \u00b7 ${n?"used "+n+"\u00d7":"unused"}</div>${pick?"":`<div>${btn("Delete","adel",a.path)}</div>`}</div>`};
+async function openPicker(p){pickPath=p;$("#pmodal").hidden=false;$("#pgrid").innerHTML='<div class="muted">Loading...</div>';if(!ASSETS)await loadAssets();const used=JSON.stringify(cfg);
+  $("#pgrid").innerHTML=ASSETS.map(a=>assetCard(a,used,true)).join("")||'<div class="muted">No uploads yet. Use Upload on the field first.</div>'}
+$("#pclose").onclick=()=>{$("#pmodal").hidden=true};
+$("#pgrid").onclick=e=>{const a=e.target.closest(".asset");if(!a)return;pushHist("pick"+pickPath);put(cfg,pickPath,a.dataset.path);$("#pmodal").hidden=true;draw();queueSave()};
+function assetDrop(){const run=async files=>{S.textContent="Uploading...";for(const f of files)await uploadRaw(f);ASSETS=null;S.textContent="Uploaded";draw()};
+  B.querySelectorAll("[data-multi]").forEach(el=>el.onchange=()=>run([...el.files]));
+  B.querySelectorAll(".adrop").forEach(z=>{z.ondragover=e=>{e.preventDefault();z.classList.add("drag")};z.ondragleave=()=>z.classList.remove("drag");z.ondrop=e=>{e.preventDefault();z.classList.remove("drag");run([...e.dataTransfer.files])}})}
+function labelOf(c){const s=c.querySelector("strong");if(s&&s.textContent.trim())return s.textContent.trim();
+  const i=c.querySelector('input[data-p][type=text],input[data-p]:not([type])');if(i&&(i.value||i.placeholder))return i.value||i.placeholder;
+  const sl=c.querySelector("select[data-p]");if(sl&&sl.value&&sl.selectedOptions[0])return sl.selectedOptions[0].text;return "Item"}
+function cardify(){B.querySelectorAll(".mini-card").forEach((c,n)=>{if(c.dataset.keep)return;const fp=c.querySelector("[data-p]"),key=tab+":"+(fp?fp.dataset.p:n);
+  const d=document.createElement("details");d.className="cd";d.dataset.k=key;d.open=openC.has(key)||c.dataset.open==="1";
+  const sm=document.createElement("summary");sm.textContent=labelOf(c);d.appendChild(sm);
+  const body=document.createElement("div");body.className="cdb";while(c.firstChild)body.appendChild(c.firstChild);d.appendChild(body);
+  d.ontoggle=()=>{d.open?openC.add(key):openC.delete(key);localStorage.setItem("shrineOpenCards",JSON.stringify([...openC]))};
+  const ti=body.querySelector('input[data-p][type=text],input[data-p]:not([type])');if(ti)ti.addEventListener("input",()=>{sm.textContent=ti.value||ti.placeholder||"Item"});
+  c.replaceWith(d)})}
+function addTools(){[B,...B.querySelectorAll("details.grp")].forEach(c=>{const cards=[...c.children].filter(x=>x.matches("details.cd"));if(cards.length<4)return;
+  const t=document.createElement("div");t.className="ctool";t.innerHTML='<input class="cf" placeholder="Filter '+cards.length+' items..."><button class="btn" type="button" data-x="c">Collapse all</button><button class="btn" type="button" data-x="e">Expand all</button>';
+  cards[0].before(t);t.querySelector(".cf").oninput=ev=>{const v=ev.target.value.toLowerCase();cards.forEach(d=>d.hidden=!d.querySelector("summary").textContent.toLowerCase().includes(v))};
+  t.querySelectorAll("[data-x]").forEach(b=>b.onclick=()=>cards.forEach(d=>{d.open=b.dataset.x==="e"}))})}
+function resetBtns(){if(tab!=="profile"&&tab!=="theme")return;B.querySelectorAll("[data-p]").forEach(el=>{const p=el.dataset.p,dv=get(DEF,p),cv=get(cfg,p);
+  if(dv===undefined||typeof dv==="object"||String(dv)===String(cv??""))return;const f=el.closest(".fld");if(!f||f.querySelector(".rs"))return;
+  const b=document.createElement("button");b.type="button";b.className="rs";b.title="Reset to default";b.textContent="\u21ba";
+  b.onclick=ev=>{ev.preventDefault();pushHist("rs"+p);put(cfg,p,dv);draw();pushTheme();queueSave(true)};f.appendChild(b)})}
+function bindDnD(){let drag=null;
+  const moveTo=(l,idx)=>{if(!drag)return;pushHist("dnd"+Math.random());const L=cfg.layout,it=L[drag.l].splice(drag.i,1)[0];if(drag.l===l&&drag.i<idx)idx--;L[l].splice(idx,0,it);drag=null;draw();queueSave(true)};
+  const clear=()=>B.querySelectorAll(".over,.before,.after,.dragging").forEach(x=>x.classList.remove("over","before","after","dragging"));
+  B.querySelectorAll(".chip").forEach(c=>{
+    c.ondragstart=e=>{drag={l:c.dataset.l,i:+c.dataset.i};c.classList.add("dragging");e.dataTransfer.effectAllowed="move";e.dataTransfer.setData("text/plain","x")};
+    c.ondragend=clear;
+    c.ondragover=e=>{e.preventDefault();e.stopPropagation();const r=c.getBoundingClientRect(),after=e.clientY>r.top+r.height/2;c.classList.toggle("after",after);c.classList.toggle("before",!after)};
+    c.ondragleave=()=>c.classList.remove("before","after");
+    c.ondrop=e=>{e.preventDefault();e.stopPropagation();const r=c.getBoundingClientRect();moveTo(c.dataset.l,+c.dataset.i+(e.clientY>r.top+r.height/2?1:0))}});
+  B.querySelectorAll(".zone").forEach(z=>{z.ondragover=e=>{e.preventDefault();z.classList.add("over")};z.ondragleave=()=>z.classList.remove("over");
+    z.ondrop=e=>{e.preventDefault();moveTo(z.dataset.l,cfg.layout[z.dataset.l].length)}})}
+function reloadPreview(){try{const w=pv.contentWindow,y=w.scrollY||0;pv.onload=()=>{try{pv.contentWindow.scrollTo({top:y,behavior:"instant"})}catch(e){}};w.location.reload()}catch(e){pv.src=pv.src}}
+function queueSave(rl=true){dirty=true;if(rl)needReload=true;S.className="studio-status warn";S.textContent="Unsaved...";clearTimeout(st);st=setTimeout(save,700)}
+async function save(){if(saving||!cfg)return;dirty=false;saving=true;S.className="studio-status";S.textContent="Saving...";
+  try{const r=await fetch("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(cfg)}),j=await r.json();
+    if(j.ok){S.textContent="Saved \u2713";if(needReload){needReload=false;reloadPreview()}if(relayout){relayout=false;try{const s2=await (await fetch("/api/state")).json();cfg.layout=s2.layout;TT=s2.titles;draw()}catch(e){}}}else{S.className="studio-status bad";S.textContent="Error: "+(j.error||"unknown")}}
+  catch(err){S.className="studio-status bad";S.textContent="Save failed: "+err.message}
+  saving=false;if(dirty)queueSave()}
+const showOut=t=>{$("#mout").textContent=t;$("#modal").hidden=false};
+$("#mclose").onclick=()=>{$("#modal").hidden=true};
+$("#pubBtn").onclick=async()=>{clearTimeout(st);if(dirty)await save();const b=$("#pubBtn");b.disabled=true;b.textContent="Publishing...";
+  try{const r=await fetch("/api/publish",{method:"POST"}),j=await r.json();showOut((j.ok?"Published!\n\n":"Publish failed.\n\n")+(j.output||""))}catch(err){showOut("Publish failed: "+err.message)}
+  b.disabled=false;b.textContent="Publish to site"};
+$("#rfBtn").onclick=async()=>{const b=$("#rfBtn");b.disabled=true;b.textContent="Refreshing...";
+  try{const r=await fetch("/api/refresh",{method:"POST"}),j=await r.json();if(j.ok){G=j.games;reloadPreview();draw();S.className="studio-status";S.textContent="Lymalink data refreshed \u2713"}else{S.className="studio-status bad";S.textContent="Refresh failed: "+j.error}}
+  catch(err){S.className="studio-status bad";S.textContent="Refresh failed"}b.disabled=false;b.textContent="Refresh Lymalink data"};
+document.querySelectorAll("#dev button").forEach(b=>b.onclick=()=>{document.querySelectorAll("#dev button").forEach(x=>x.classList.toggle("on",x===b));pv.style.width=b.dataset.w});
+window.addEventListener("message",async ev=>{const k=ev.data&&ev.data.shrineEdit;if(k===undefined)return;await load();tab="games";localStorage.setItem("shrineStudioTab",tab);
+  if(k.startsWith("custom:")){sel="";draw();const el=document.getElementById("customGamesSection");if(el){el.open=true;el.scrollIntoView({behavior:"smooth",block:"start"});el.classList.remove("flash");void el.offsetWidth;el.classList.add("flash")}}
+  else{sel=k;draw()}});
+addEventListener("beforeunload",e=>{if(dirty||saving){e.preventDefault();e.returnValue=""}});
+tab=localStorage.getItem("shrineStudioTab")||"profile";
+load().then(()=>{draw();S.className="studio-status";S.textContent="Ready"}).catch(err=>{S.className="studio-status bad";S.textContent="Could not load: "+err.message});
 })();
 </script>
 """
+
+
+SHELL_CSS = """
+body.studio-shell{display:grid;grid-template-columns:minmax(0,1fr) 480px;height:100vh;overflow:hidden;background:#0a0a0b;font-size:13px;margin:0}
+#stage{display:flex;flex-direction:column;min-width:0;height:100vh;background:#050506}
+#bar{display:flex;gap:6px;align-items:center;padding:8px 12px;border-bottom:1px solid rgba(255,255,255,.1);background:#0b0d13}
+#bar .grow{flex:1}#bar button,.studio-top .btn{background:#222636;color:#f3f5fa;border:1px solid rgba(255,255,255,.14);border-radius:8px;padding:6px 12px;font-weight:600;cursor:pointer}
+#dev button.on{background:#f3f5fa;color:#0a0a0b}
+#frameWrap{flex:1;display:flex;justify-content:center;overflow:hidden;background:#050506}
+#pv{border:0;width:100%;height:100%;background:#0a0a0b;transition:width .25s}
+.studio-shell .studio-drawer{position:static;display:flex;width:auto;height:100vh;z-index:auto;box-shadow:none;border-left:1px solid rgba(255,255,255,.12)}
+.studio-top{gap:10px}.studio-top .studio-status{flex:1;text-align:right}
+.studio-status.warn{color:#f5c542}.studio-status.bad{color:#ff6b6b}
+.studio-top .btn.pri{background:#f3f5fa;color:#0a0a0b;border:0;flex:none}.studio-top .btn:disabled{opacity:.6;cursor:wait}
+details.grp>summary{cursor:pointer;font-weight:700;padding:4px 0;list-style:none;user-select:none}
+details.grp>summary::before{content:"\\25B8";display:inline-block;width:14px;transition:transform .15s}
+details.grp[open]>summary::before{transform:rotate(90deg)}
+details.grp>*:not(summary){margin-top:10px}
+.thumb{width:34px;height:34px;object-fit:cover;border-radius:6px;border:1px solid rgba(255,255,255,.14);flex:none}
+.upl.drag{outline:2px dashed #7c9cff;outline-offset:3px;border-radius:8px}
+.rng{display:flex;gap:10px;align-items:center}.rng input{flex:1;padding:0}.rng output{min-width:34px;text-align:right;color:#f3f5fa}
+#modal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:99}
+#modal .mbox{background:#10121a;border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:18px;width:min(640px,92vw);display:grid;gap:12px}
+#mout{white-space:pre-wrap;max-height:55vh;overflow:auto;margin:0;font-size:12px;color:#d6dae6}
+.studio-shell,.studio-shell button,.studio-shell input,.studio-shell select,.studio-shell textarea{font-family:var(--font)}
+.studio-drawer{font-size:13px;line-height:1.4}.fld{position:relative;font-size:12px;font-weight:500}
+.rs{position:absolute;top:-2px;right:0;background:none;border:0;color:#8c93a6;cursor:pointer;font-size:14px;padding:0 4px}.rs:hover{color:#fff}
+details.cd{background:#161924;border:1px solid rgba(255,255,255,.09);border-radius:10px}
+details.cd>summary{padding:10px 12px;cursor:pointer;font-weight:600;list-style:none;display:flex;gap:8px;align-items:center;user-select:none;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+details.cd>summary::before{content:"\25B8";color:#8c93a6;transition:transform .15s;flex:none}details.cd[open]>summary::before{transform:rotate(90deg)}
+details.cd>summary:hover{background:rgba(255,255,255,.04);border-radius:10px}
+.cdb{padding:2px 12px 12px;display:grid;gap:10px}
+.ctool{display:flex;gap:6px}.ctool .cf{flex:1;min-width:0}
+.presets{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:8px}
+.pre{display:flex;gap:8px;align-items:center;padding:10px;border:1px solid;cursor:pointer;text-align:left;font-weight:600}.pre:hover{transform:translateY(-2px)}.pre .sw{width:14px;height:14px;border-radius:50%;flex:none}
+.lay .zwrap{display:grid;grid-template-columns:1fr 150px;gap:10px;margin-bottom:10px}
+.zone{background:#12141d;border:1px dashed rgba(255,255,255,.16);border-radius:10px;padding:8px;min-height:80px;display:grid;gap:6px;align-content:start}
+.zone.over{border-color:#7c9cff;background:#171b2b}.zt{font-size:10.5px;text-transform:uppercase;letter-spacing:.08em;color:#8c93a6}.zh{padding:6px 2px}
+.chip{background:#1d2130;border:1px solid rgba(255,255,255,.12);border-radius:8px;padding:8px 10px;cursor:grab;display:flex;gap:8px;align-items:center;user-select:none;position:relative;font-weight:500}
+.chip.dragging{opacity:.4}.chip.before::before,.chip.after::after{content:"";position:absolute;left:0;right:0;height:3px;background:#7c9cff;border-radius:2px}
+.chip.before::before{top:-5px}.chip.after::after{bottom:-5px}.grip{opacity:.5}
+.agrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:10px}
+.asset{background:#161924;border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:6px;display:grid;gap:4px;cursor:pointer;font-size:11px;min-width:0}
+.asset:hover{border-color:#7c9cff}.asset img,.asset video,.aico{width:100%;aspect-ratio:1;object-fit:cover;border-radius:6px;background:#000;display:flex;align-items:center;justify-content:center;font-size:22px;color:#8c93a6}
+.asset .an{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}.asset .am{color:#8c93a6}
+.adrop{border:2px dashed rgba(255,255,255,.18);border-radius:10px;padding:14px;text-align:center;color:#8c93a6}.adrop.drag{border-color:#7c9cff;color:#fff}
+#pmodal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:99}
+#pmodal .mbox{background:#10121a;border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:16px;width:min(760px,94vw);max-height:80vh;overflow:auto;display:grid;gap:12px}
+.mh{display:flex;justify-content:space-between;align-items:center}
+"""
+SHELL_HTML = """
+<main id="stage"><div id="bar"><span id="dev"><button type="button" class="on" data-w="100%">Desktop</button> <button type="button" data-w="820px">Tablet</button> <button type="button" data-w="400px">Phone</button></span>
+<span class="grow"></span><button type="button" id="rfBtn">Refresh Lymalink data</button></div>
+<div id="frameWrap"><iframe id="pv" src="/index.html" title="Live preview"></iframe></div></main>
+<aside class="studio-drawer open" id="studioDrawer" aria-label="Shrine Studio">
+  <div class="studio-top"><strong>Shrine Studio</strong><button class="btn" id="undoBtn" type="button" title="Undo (Ctrl+Z)" disabled>&#8630;</button><button class="btn" id="redoBtn" type="button" title="Redo (Ctrl+Y)" disabled>&#8631;</button><span class="studio-status" id="studioStatus">Loading...</span><button class="btn pri" id="pubBtn" type="button">Publish to site</button></div>
+  <div class="studio-tabs" id="studioTabs">
+    <button type="button" class="active" data-tab="profile">Profile</button><button type="button" data-tab="theme">Theme</button>
+    <button type="button" data-tab="layout">Layout</button><button type="button" data-tab="games">Games</button>
+    <button type="button" data-tab="lists">Lists</button><button type="button" data-tab="widgets">Widgets</button><button type="button" data-tab="assets">Assets</button>
+  </div>
+  <div class="studio-body" id="studioBody"><div class="muted">Loading...</div></div>
+</aside>
+<div id="pmodal" hidden><div class="mbox wide"><div class="mh"><b>Choose a file</b><button class="btn" id="pclose" type="button">Close</button></div><div class="agrid" id="pgrid"></div></div></div>
+<div id="modal" hidden><div class="mbox"><pre id="mout"></pre><button class="btn" id="mclose" type="button">Close</button></div></div>
+"""
+STUDIO_SHELL = ('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Shrine Studio</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"><style>'
+                ':root{--bg:#0a0a0b;--text:#f2f2f2;--accent:#7c9cff;--muted:#8a8a90;--line:rgba(255,255,255,.12);--font:Inter,system-ui,-apple-system,Segoe UI,sans-serif}' + CSS + SHELL_CSS
+                + '</style></head><body class="studio-shell">' + SHELL_HTML + STUDIO_JS + '</body></html>')
+STUDIO_BRIDGE = ("<script>document.addEventListener('click',function(e){var b=e.target.closest('.edit');if(!b)return;e.preventDefault();e.stopPropagation();"
+                 "parent.postMessage({shrineEdit:b.dataset.key||''},'*')},true);"
+                 "addEventListener('message',function(e){var t=e.data&&e.data.shrineTheme;if(!t)return;var R=document.documentElement,s=R.style;"
+                 "var m={background:'--bg',card:'--card',text:'--text',muted:'--muted',accent:'--accent'};for(var k in m)if(t[k])s.setProperty(m[k],t[k]);"
+                 "s.setProperty('--r',(+t.radius||0)+'px');s.setProperty('--w',(+t.width||1160)+'px');"
+                 "s.setProperty('--bw',(t.border_width===''||t.border_width==null?1:+t.border_width)+'px');"
+                 "if(t.border_color)s.setProperty('--bd',t.border_color);else s.removeProperty('--bd');"
+                 "s.setProperty('--line','color-mix(in srgb,'+(t.text||'#fff')+' 14%,transparent)');R.dataset.scale=t.scale||'auto';dispatchEvent(new Event('resize'))});</script>")
+ZOOM_JS = ("<script>(function(){var d=document.documentElement;function f(){var s=d.dataset.scale||'auto',w=parseFloat(getComputedStyle(d).getPropertyValue('--w'))||1160,"
+           "z=s==='auto'?Math.min(1.75,Math.max(1,innerWidth/(w+160))):(parseFloat(s)||100)/100;d.style.setProperty('--zoom',z.toFixed(3))}f();addEventListener('resize',f)})()</script>")
 
 
 BUILTIN = {"favorites": "Favorite Games", "trophies": "Trophy Showcase", "bio": "Bio", "setup_photo": "Setup Photo",
@@ -843,8 +1061,9 @@ CROWN = '<svg class="crown-ic" viewBox="0 0 24 24"><path d="M3 7l4.5 4L12 4l4.5 
 
 SCRIPT = """<script>(()=>{const d=document;d.documentElement.classList.add('js');
 const tabs=[...d.querySelectorAll('[data-t]')],ps=[...d.querySelectorAll('.panel')];
-const show=n=>{tabs.forEach(t=>t.classList.toggle('on',t.dataset.t===n&&!!t.closest('.tabs')));ps.forEach(p=>p.hidden=p.dataset.p!==n)};
+const show=n=>{try{sessionStorage.setItem('shrineTab',n)}catch(e){};tabs.forEach(t=>t.classList.toggle('on',t.dataset.t===n&&!!t.closest('.tabs')));ps.forEach(p=>p.hidden=p.dataset.p!==n)};
 tabs.forEach(t=>t.onclick=()=>{show(t.dataset.t);scrollTo({top:0,behavior:'smooth'})});
+try{const sv=sessionStorage.getItem('shrineTab');if(sv&&ps.some(p=>p.dataset.p===sv))show(sv)}catch(e){}
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.05});
 d.querySelectorAll('.rv-on').forEach(el=>io.observe(el));
 d.querySelectorAll('[data-count]').forEach(el=>{const n=+el.dataset.count,t0=performance.now();(function s(t){const p=Math.min(1,(t-t0)/1000);
@@ -1131,9 +1350,12 @@ def render(cfg, games, out, embed, studio=False):
                 mime = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
                 cache[f] = f"data:{mime};base64," + base64.b64encode(f.read_bytes()).decode()
             else:
-                name = hashlib.md5(str(f).encode()).hexdigest()[:12] + f.suffix.lower()
-                (out / "assets").mkdir(parents=True, exist_ok=True)
-                shutil.copy2(f, out / "assets" / name)
+                name = _fhash(f) + f.suffix.lower()
+                dst = out / "assets" / name
+                if not dst.exists():
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(f, dst)
+                USED.add(name)
                 cache[f] = "assets/" + name
         return cache[f]
 
@@ -1209,7 +1431,12 @@ def render(cfg, games, out, embed, studio=False):
     av = img(P["avatar"])
     av_html = (f'<img class="av" src="{av}" alt="{esc(P["name"])}">' if av
                else f'<div class="av ph-av">{esc((P["name"] or "?")[0].upper())}</div>')
-    hero = (f'<header class="hd"><div class="who"><div class="avw">{av_html}</div><div><h1>{esc(P["name"])}'
+    FR = P.get("frame") or {}
+    avw_cls = "avw f-%s s-%s" % (esc(str(FR.get("style") or "spin")), esc(str(FR.get("shape") or "circle")))
+    avw_style = f' style="--fc:{esc(str(FR["color"]))}"' if FR.get("color") else ""
+    fimg = img(FR.get("image")) if FR.get("image") else ""
+    frame_img = f'<img class="frame-img" src="{fimg}" alt="">' if fimg else ""
+    hero = (f'<header class="hd"><div class="who"><div class="{avw_cls}"{avw_style}>{av_html}{frame_img}</div><div><h1>{esc(P["name"])}'
             f'<span class="badge">{esc(P["title"])}</span></h1><div class="links">{links}</div></div></div>'
             f'<div class="hs">{stat("Games", "games", len(allg))}{stat("100%", "completed", done_n)}'
             f'{stat("Achievements", "achievements", n_ach)}{stat("Hours", "hours", tot_h)}</div></header>')
@@ -1224,7 +1451,7 @@ def render(cfg, games, out, embed, studio=False):
         favs = favs[:fav_max]
     if favs:
         fav_title = FC.get("title") or st("favorites", "Favorite Games")
-        grid_style = f'style="grid-template-columns:repeat({fav_cols},minmax(0,1fr))"'
+        grid_style = f'style="--cols:{fav_cols}"'
         cards = "".join(gcard(g, crown=(i == crown_idx and crown_idx >= 0)) for i, g in enumerate(favs))
         add("favorites", fav_title, f'<div class="g5 pt" {grid_style}>{cards}</div>')
 
@@ -1452,23 +1679,41 @@ def render(cfg, games, out, embed, studio=False):
     overlay_css = f"linear-gradient(rgba(0,0,0,{dim_lo:.3f}),rgba(0,0,0,{dim_hi:.3f}))"
 
     body_class = ("wpv" if wp_is_video and wp else ("wp" if wp else ""))
+    if not wp and str(T.get("bg_style") or "solid") in ("gradient", "grid", "dots", "scan"):
+        body_class = "bgs-" + str(T["bg_style"])
     wp_video_html = (f'<div class="wpbg" aria-hidden="true">'
                      f'<video autoplay muted loop playsinline preload="auto" src="{wp}"></video>'
                      f'<div class="wpbg-ov"></div></div>') if (wp_is_video and wp) else ""
     page_bg = f"color-mix(in srgb,var(--bg) {page_op}%,transparent)" if wp else "var(--bg)"
     music = img(T["music"])
+    fam = re.sub(r"[^A-Za-z0-9 \-]", "", str(T.get("font_name") or "")).strip()
+    fam_css = f'"{fam}",' if fam else ""
+    fam_link = (f'<link href="https://fonts.googleapis.com/css2?family={fam.replace(" ", "+")}:wght@400;500;600;700&display=swap" rel="stylesheet">' if fam else "")
+    bd = str(T.get("border_color") or "")
+    bd_css = f"--bd:{esc(bd)};" if bd else ""
+    sh = {"soft": "0 8px 24px rgba(0,0,0,.35)", "glow": "0 0 18px color-mix(in srgb,var(--accent) 38%,transparent)",
+          "hard": "4px 4px 0 var(--accent)"}.get(str(T.get("shadow") or ""), "none")
+    try:
+        bw = max(0, min(8, int(float(T.get("border_width", 1)))))
+    except (TypeError, ValueError):
+        bw = 1
     vars_ = (f':root{{--bg:{T["background"]};--card:{T["card"]};--text:{T["text"]};--muted:{T["muted"]};'
-             f'--accent:{T["accent"]};--font:"Inter",{T["font"]};--r:{T.get("radius", 4)}px;--w:{T.get("width", 1160)}px;'
+             f'--accent:{T["accent"]};--font:{fam_css}"Inter",{T["font"]};--bw:{bw}px;--sh:{sh};{bd_css}--r:{T.get("radius", 4)}px;--w:{T.get("width", 1160)}px;'
              f'--line:color-mix(in srgb,{T["text"]} 14%,transparent);--good:#3ddc84;'
              f'--wp-ov:{overlay_css};--page-bg:{page_bg};'
              + ((f'--wp:url("{wp}");') if wp and not wp_is_video else "") + "}")
 
+    og_img = str(P.get("avatar") or "")
+    og = (f'<meta property="og:title" content="{esc(P["name"])} - gamer profile">'
+          f'<meta property="og:description" content="{len(allg)} games &middot; {n_ach:,} achievements &middot; {fmt_n(tot_h)} hours">'
+          + (f'<meta property="og:image" content="{esc(og_img)}">' if og_img.startswith("http") else "")
+          + f'<meta name="theme-color" content="{esc(T["background"])}">')
     return (
-        '<!doctype html><html><head><meta charset="utf-8">'
+        f'<!doctype html><html data-scale="{esc(str(T.get("scale", "auto")))}"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
-        '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">'
-        f'<title>{esc(P["name"])} - Shrine</title><style>{vars_}{CSS}</style></head>'
+        f'<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">{fam_link}'
+        f'<title>{esc(P["name"])} - Shrine</title><style>{vars_}{CSS}</style>{ZOOM_JS}{og}</head>'
         f'<body class="{body_class}">{wp_video_html}<div class="page">{hero}{tabs}'
         f'<div class="panel" data-p="profile"><div class="two{"" if side_html else " one"}"><div>{main_html}</div>'
         f'{f"<aside>{side_html}</aside>" if side_html else ""}</div></div>'
@@ -1478,25 +1723,31 @@ def render(cfg, games, out, embed, studio=False):
         f'{lists_panel}'
         f'</div>'
         + (f'<audio controls loop src="{music}"></audio>' if music else "")
-        + SCRIPT + (STUDIO_JS if studio else "") + "</body></html>"
+        + SCRIPT + (STUDIO_BRIDGE if studio else "") + "</body></html>"
     )
 
 
 def build(cfg, embed=False, dest=None, studio=False, out_dir=None):
-    games = finalize(cfg, load_games(cfg))
-    out = Path(out_dir or cfg["output_dir"])
-    out = out if out.is_absolute() else HERE / out
-    if dest:
-        doc = render(cfg, games, out, True, studio=False)
-        dest.write_text(doc, encoding="utf-8")
-        print(f"Wrote {dest} ({dest.stat().st_size // 1024} KB)")
+    with BUILD_LOCK:
+        games = finalize(cfg, load_games(cfg))
+        out = Path(out_dir or cfg["output_dir"])
+        out = out if out.is_absolute() else HERE / out
+        if dest:
+            doc = render(cfg, games, out, True, studio=False)
+            dest.write_text(doc, encoding="utf-8")
+            print(f"Wrote {dest} ({dest.stat().st_size // 1024} KB)")
+            return out
+        USED.clear()
+        out.mkdir(parents=True, exist_ok=True)
+        (out / "index.html").write_text(render(cfg, games, out, False, studio=studio), encoding="utf-8")
+        (out / ".nojekyll").touch()
+        ad = out / "assets"
+        if ad.is_dir():  # drop images nothing references any more
+            for x in ad.iterdir():
+                if x.is_file() and x.name not in USED:
+                    x.unlink()
+        print(f"Built {out / 'index.html'} ({len(games)} games)")
         return out
-    shutil.rmtree(out / "assets", ignore_errors=True)
-    out.mkdir(parents=True, exist_ok=True)
-    (out / "index.html").write_text(render(cfg, games, out, False, studio=studio), encoding="utf-8")
-    (out / ".nojekyll").touch()
-    print(f"Built {out / 'index.html'} ({len(games)} games)")
-    return out
 
 
 def games_summary(cfg):
@@ -1517,57 +1768,93 @@ def clean(cfg):
 
 
 def serve_studio():
-    import urllib.parse, traceback
-    cfg = load_cfg()
-    PREVIEW = HERE / "preview"
-    out = build(cfg, studio=True, out_dir=PREVIEW)
-    up = HERE / "uploads"
+    import urllib.parse, traceback, webbrowser
+    PREVIEW, up = HERE / "preview", HERE / "uploads"
+    build(load_cfg(), studio=True, out_dir=PREVIEW)
 
-    class StudioHandler(http.server.SimpleHTTPRequestHandler):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, directory=str(out), **kwargs)
+    class H(http.server.SimpleHTTPRequestHandler):
+        def __init__(self, *a, **k):
+            super().__init__(*a, directory=str(PREVIEW), **k)
 
-        def _json(self, code, payload):
-            raw = json.dumps(payload).encode("utf-8")
+        def end_headers(self):
+            self.send_header("Cache-Control", "no-store")
+            super().end_headers()
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body, ctype="application/json; charset=utf-8"):
+            raw = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
 
+        def _json(self, code, payload):
+            self._send(code, json.dumps(payload))
+
         def do_GET(self):
-            if self.path == "/api/state":
+            path = urllib.parse.urlparse(self.path).path
+            if path in ("/", "/studio"):
+                return self._send(200, STUDIO_SHELL, "text/html; charset=utf-8")
+            if path == "/api/state":
                 c = load_cfg()
                 mm, ss, hid = effective_layout(c)
                 return self._json(200, {"config": c, "games": games_summary(c), "titles": block_titles(c),
-                                        "layout": {"main": mm, "side": ss, "hidden": hid}})
+                                        "layout": {"main": mm, "side": ss, "hidden": hid}, "defaults": DEFAULT})
+            if path == "/api/assets":
+                kinds = {"image": (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp"), "video": (".webm", ".mp4", ".mov", ".m4v", ".ogv"),
+                         "audio": (".mp3", ".ogg", ".wav", ".m4a", ".flac")}
+                fs = sorted((f for f in up.glob("*") if f.is_file()), key=lambda f: -f.stat().st_mtime) if up.is_dir() else []
+                kind = lambda f: next((k for k, e in kinds.items() if f.suffix.lower() in e), "file")
+                return self._json(200, {"files": [{"name": f.name, "path": "uploads/" + f.name, "size": f.stat().st_size, "kind": kind(f)} for f in fs]})
+            if path.startswith("/uploads/"):
+                f = (up / urllib.parse.unquote(path[len("/uploads/"):])).resolve()
+                if f.is_file() and up.resolve() in f.parents:
+                    return self._send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+                return self.send_error(404)
             return super().do_GET()
 
         def do_POST(self):
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
-            if self.path == "/api/save":
-                try:
+            try:
+                if self.path == "/api/save":
                     saved = save_cfg(clean(json.loads(raw.decode("utf-8"))))
                     build(saved, studio=True, out_dir=PREVIEW)
                     return self._json(200, {"ok": True})
-                except Exception as e:
-                    traceback.print_exc()
-                    return self._json(500, {"ok": False, "error": str(e)})
-            if self.path.startswith("/api/upload"):
-                try:
+                if self.path == "/api/refresh":
+                    c = load_cfg()
+                    load_games(c, force=True)
+                    build(c, studio=True, out_dir=PREVIEW)
+                    return self._json(200, {"ok": True, "games": games_summary(c)})
+                if self.path == "/api/publish":
+                    r = subprocess.run([sys.executable, str(HERE / "shrine.py"), "update"], cwd=str(HERE), capture_output=True,
+                                       encoding="utf-8", errors="replace", timeout=900,
+                                       env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+                    return self._json(200, {"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()})
+                if self.path.startswith("/api/asset-delete"):
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    f = (up / q.get("name", [""])[0]).resolve()
+                    if f.is_file() and up.resolve() in f.parents:
+                        f.unlink()
+                    return self._json(200, {"ok": True})
+                if self.path.startswith("/api/upload"):
                     q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     name = re.sub(r"[^A-Za-z0-9._-]", "_", q.get("name", ["file"])[0])
                     up.mkdir(exist_ok=True)
                     fn = hashlib.md5(raw).hexdigest()[:8] + "_" + name
                     (up / fn).write_bytes(raw)
                     return self._json(200, {"path": "uploads/" + fn})
-                except Exception as e:
-                    traceback.print_exc()
-                    return self._json(500, {"ok": False, "error": str(e)})
+            except Exception as e:
+                traceback.print_exc()
+                return self._json(500, {"ok": False, "error": str(e)})
             self.send_error(404)
 
-    print("Shrine Studio at http://localhost:8000  (Ctrl+C to stop)")
-    http.server.ThreadingHTTPServer(("127.0.0.1", 8000), StudioHandler).serve_forever()
+    url = "http://localhost:8000/studio"
+    print(f"Shrine Studio at {url}  (Ctrl+C to stop)")
+    threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    http.server.ThreadingHTTPServer(("127.0.0.1", 8000), H).serve_forever()
 
 
 def git(*args, live=False):

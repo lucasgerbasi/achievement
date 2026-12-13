@@ -10,22 +10,38 @@
       {
         "label": "Steam",
         "url": "https://steamcommunity.com/id/lugerp/"
+      },
+      {
+        "label": "Osu",
+        "url": "https://osu.ppy.sh/users/33255868"
       }
-    ]
+    ],
+    "frame": {
+      "style": "dual",
+      "shape": "circle",
+      "color": "",
+      "image": ""
+    }
   },
   "theme": {
     "background": "#0a0a0b",
     "card": "#111113",
     "text": "#f2f2f2",
-    "muted": "#8a8a90",
+    "muted": "#a2a2a9",
     "accent": "#ffffff",
     "wallpaper": "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/items/625960/79cf4e6dee042e7b41100106495437c038e5ec26.webm",
     "wallpaper_dim": 65,
     "page_opacity": 50,
     "music": "",
     "font": "system-ui, sans-serif",
-    "radius": 16,
-    "width": 1160
+    "radius": 4,
+    "width": 1160,
+    "scale": "auto",
+    "font_name": "",
+    "border_width": 1,
+    "border_color": "",
+    "shadow": "none",
+    "bg_style": "solid"
   },
   "stat_overrides": {},
   "favorites": [
@@ -51,7 +67,7 @@
     "trophy_count": 30
   },
   "currently_playing": {
-    "game": "custom:Osu",
+    "game": "2694490",
     "note": ""
   },
   "showcase_achievements": [],
