@@ -1,0 +1,5 @@
+preview/
+site/
+__pycache__/
+*.bak*
+shrine_export.html

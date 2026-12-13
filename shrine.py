@@ -8,7 +8,8 @@ Shrine - personal gamer profile generator. Python 3.8+, standard library only.
   python shrine.py build      generate the static site into output_dir
   python shrine.py serve      build + open studio/preview at http://localhost:8000
   python shrine.py export     build ONE self-contained shrine_export.html (images embedded)
-  python shrine.py publish    build, then git add/commit/push in output_dir (your Pages repo)
+  python shrine.py update     build + commit + push to GitHub Pages (same as publish; this is what update.bat runs)
+  python shrine.py setup URL  one-time: turn this folder into a git repo that pushes to URL
 """
 import base64, functools, hashlib, html, http.server, json, mimetypes, os, re
 import shutil, sqlite3, subprocess, sys, tempfile
@@ -24,13 +25,16 @@ esc = html.escape
 
 DEFAULT = {
     "lymalink_dir": "%APPDATA%/Lymalink",
-    "output_dir": "site",
+    "output_dir": "docs",
     "profile": {"name": "Your Name", "title": "Gamer", "bio": "", "avatar": "", "links": []},
     "theme": {"background": "#0a0a0b", "card": "#111113", "text": "#f2f2f2", "muted": "#8a8a90", "accent": "#ffffff",
               "wallpaper": "", "wallpaper_dim": 65, "page_opacity": 0, "music": "",
               "font": "system-ui, -apple-system, 'Segoe UI', sans-serif", "radius": 4, "width": 1160},
     "stat_overrides": {},
     "favorites": [],
+    "favorites_config": {"title": "Favorite Games", "columns": 5, "max": 0, "crown_index": 0},
+    "section_titles": {},
+    "widget_config": {"recent_count": 5, "trophy_count": 30},
     "currently_playing": {"game": "", "note": ""},
     "showcase_achievements": [],
     "custom_achievements": [],
@@ -354,16 +358,15 @@ def find(games, ref):
                  if k.lower() == ref or g["title"].lower() == ref or g["title"].lower() == clean), None)
 
 
-# ---------- rendering ----------
 CSS = """
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 [hidden]{display:none!important}
 body{margin:0;color:var(--text);font-family:var(--font);line-height:1.45;font-size:12px;-webkit-font-smoothing:antialiased;background:var(--bg)}
 body.wp{background-image:var(--wp-ov,linear-gradient(rgba(0,0,0,.45),rgba(0,0,0,.7))),var(--wp);background-size:cover;background-attachment:fixed;background-position:center}
+body.wp .page{background:var(--page-bg,var(--bg))}
 body.wpv{background:transparent}
 body.wpv .page{background:var(--page-bg,transparent)}
-body.wp .page{background:var(--page-bg,var(--bg))}
 .wpbg{position:fixed;inset:0;z-index:-1;overflow:hidden;pointer-events:none;background:#000}
 .wpbg video,.wpbg img{position:absolute;top:50%;left:50%;min-width:100%;min-height:100%;width:auto;height:auto;
   transform:translate(-50%,-50%);object-fit:cover;display:block}
@@ -452,10 +455,14 @@ transition:transform .25s cubic-bezier(.2,.7,.2,1),box-shadow .25s,border-color 
 .tt-g{color:#8a8a90;font-size:10px;margin-top:2px;overflow:hidden;text-overflow:ellipsis}
 
 .achs{display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:10px;margin-top:24px}
-.a{display:flex;gap:11px;align-items:center;padding:9px;border:1px solid var(--line);border-radius:6px;transition:transform .2s,background .2s,border-color .2s;animation:up .5s both}
+.a{display:flex;gap:11px;align-items:center;padding:9px;min-height:66px;border:1px solid var(--line);border-radius:6px;transition:transform .2s,background .2s,border-color .2s;animation:up .5s both}
 .a:hover{transform:translateY(-3px);background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.3)}
 .a img,.a .ai{width:48px;height:48px;border-radius:4px;object-fit:cover;flex:none;background:#000;display:flex;align-items:center;justify-content:center}
 .a b{display:block;line-height:1.25}
+.ach-group-h{font-size:12px;font-weight:700;margin:22px 0 10px;padding-bottom:7px;border-bottom:1px solid var(--line);display:flex;justify-content:space-between;align-items:baseline;gap:8px;color:var(--text)}
+.ach-group-h:first-child{margin-top:0}
+.ach-group-h .muted{font-weight:400;font-size:10.5px;letter-spacing:0;text-transform:none}
+.ach-group-h + .achs{margin-top:0}
 .tools{display:flex;gap:10px;margin:24px 0 18px}
 .tools input{flex:1}
 .setimg{width:100%;border:1px solid var(--line);border-radius:var(--r);display:block}
@@ -625,12 +632,28 @@ const chk=(l,p)=>`<label class="fld"><span><input type="checkbox" data-p="${E(p)
 const PRE={black:{background:"#0a0a0b",card:"#111113",text:"#f2f2f2",muted:"#8a8a90",accent:"#ffffff"},midnight:{background:"#0a0c14",card:"#10131d",text:"#e9edf7",muted:"#8791aa",accent:"#7c9cff"},crimson:{background:"#0b0809",card:"#141011",text:"#f4eeee",muted:"#9a8a8d",accent:"#e5484d"},light:{background:"#f6f6f7",card:"#ffffff",text:"#141416",muted:"#6b6b73",accent:"#111111"}};
 
 const T={
-profile:()=>`${F("Display name",P("profile","name"))}${F("Title badge",P("profile","title"))}${TA("Bio",P("profile","bio"))}${IM("Avatar",P("profile","avatar"))}
+profile:()=>{
+  const max=Math.max(0,Number((cfg.favorites_config||{}).max)||0);
+  const crownIdx=Number((cfg.favorites_config||{}).crown_index)||0;
+  return `${F("Display name",P("profile","name"))}${F("Title badge",P("profile","title"))}${TA("Bio",P("profile","bio"))}${IM("Avatar",P("profile","avatar"))}
 <b>Links</b>${arr(cfg.profile.links).map((l,i)=>`<div class="mini-card"><div class="row2">${F("Label",P("profile","links",i,"label"))}${F("URL",P("profile","links",i,"url"))}</div>${btn("Remove","dl",i)}</div>`).join("")}${btn("+ Link","al")}
 <b>Header stats</b><div class="muted">Leave blank for automatic.</div><div class="row2">${F("Games",P("stat_overrides","games"))}${F("100%",P("stat_overrides","completed"))}${F("Achievements",P("stat_overrides","achievements"))}${F("Hours",P("stat_overrides","hours"))}</div>
 <b>Currently playing</b><label class="fld">Game<select data-p="${P("currently_playing","game")}"><option value="">None</option>${gAll(cfg.currently_playing.game)}</select></label>${F("Note",P("currently_playing","note"))}
-<b>Favorite games (first = crown)</b>${arr(cfg.favorites).map((f,i)=>`<div class="lrow"><select data-p="${P("favorites",i)}">${gAll(f)}</select><span class="acts">${btn("↑","fv",i+",-1")}${btn("↓","fv",i+",1")}${btn("✕","fv",i+",x")}</span></div>`).join("")}
-<div class="lrow"><select id="favAdd"><option value="">Add a game...</option>${gAll("")}</select>${btn("Add","fa")}</div>`,
+<b>Favorites display</b>
+<div class="row2">${F("Section title",P("favorites_config","title"),"text","Favorite Games")}${F("Grid columns (1-10)",P("favorites_config","columns"),"number")}</div>
+<div class="row2">${F("Max favorites (0 = no limit)",P("favorites_config","max"),"number")}${F("Crown index (0 = first, -1 = none)",P("favorites_config","crown_index"),"number")}</div>
+<div class="muted" style="margin-top:-4px">Crown index: which favorite (0-based) gets the crown. -1 hides it entirely. Max: cap on how many favorites are shown (0 = show all).</div>
+<b>Favorite games (${arr(cfg.favorites).length}${max>0?' / '+max:''})</b>
+${arr(cfg.favorites).map((f,i)=>`<div class="lrow"${i===crownIdx?' style="border-color:rgba(255,200,0,.35)"':''}><span style="min-width:22px;text-align:right;color:#8c93a6;font-size:.72rem">${i+1}${i===crownIdx?' 👑':''}</span><select data-p="${P("favorites",i)}">${gAll(f)}</select><span class="acts">${btn("↑","fv",i+",-1")}${btn("↓","fv",i+",1")}${btn("✕","fv",i+",x")}</span></div>`).join("")}
+<div class="lrow"><select id="favAdd"><option value="">Add a game...</option>${gAll("")}</select>${btn("Add","fa")}</div>
+<b>Section titles</b>
+<div class="muted" style="margin-top:-6px">Leave blank to use the default.</div>
+<div class="row2">${F("Bio",P("section_titles","bio"),"text","Bio")}${F("Recent games",P("section_titles","recent"),"text","Recent Games")}</div>
+<div class="row2">${F("Currently playing",P("section_titles","playing"),"text","Currently Playing")}${F("Reviews",P("section_titles","reviews"),"text","Reviews")}</div>
+<div class="row2">${F("Setup",P("section_titles","setup_photo"),"text","Setup")}${F("Setup list",P("section_titles","setup_list"),"text","Setup")}</div>
+<b>Widget counts</b>
+<div class="row2">${F("Recent games shown",P("widget_config","recent_count"),"number")}${F("Trophies shown in carousel",P("widget_config","trophy_count"),"number")}</div>`;
+},
 theme:()=>`<b>Presets</b><div class="row2">${Object.keys(PRE).map(n=>btn(n[0].toUpperCase()+n.slice(1),"pre",n)).join("")}</div>
 <div class="row2">${F("Background",P("theme","background"),"color")}${F("Cards",P("theme","card"),"color")}${F("Text",P("theme","text"),"color")}${F("Accent",P("theme","accent"),"color")}</div>
 ${F("Muted text",P("theme","muted"),"color")}${F("Font family",P("theme","font"))}<div class="row2">${F("Corner radius (px)",P("theme","radius"),"number")}${F("Page width (px)",P("theme","width"),"number")}</div>
@@ -694,7 +717,15 @@ const nid=()=>"w"+Date.now().toString(36);
 const nLid=()=>"L"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 const A={
 al(){if(!cfg.profile)cfg.profile={};if(!Array.isArray(cfg.profile.links))cfg.profile.links=[];cfg.profile.links.push({label:"Link",url:"https://"})},dl(i){arr(cfg.profile.links).splice(+i,1)},
-fa(){const v=$("#favAdd").value;if(v){if(!Array.isArray(cfg.favorites))cfg.favorites=[];cfg.favorites.push(v)}},
+fa(){
+  const v=$("#favAdd").value;if(!v)return;
+  if(!Array.isArray(cfg.favorites))cfg.favorites=[];
+  const max=Math.max(0,Number((cfg.favorites_config||{}).max)||0);
+  if(max>0&&cfg.favorites.length>=max){
+    S.textContent=`Max ${max} favorites reached`;setTimeout(()=>{S.textContent=''},2500);return;
+  }
+  cfg.favorites.push(v);
+},
 fv(a){const[i,d]=a.split(","),f=arr(cfg.favorites),n=+i;if(d==="x")f.splice(n,1);else{const m=n+ +d;if(m>=0&&m<f.length)[f[n],f[m]]=[f[m],f[n]]}},
 pre(n){Object.assign(cfg.theme,PRE[n])},
 ly(a){const[l,i,op]=a.split(","),n=+i,L=cfg.layout;if(!L)return;if(!Array.isArray(L[l]))L[l]=[];const arr2=L[l];
@@ -762,7 +793,7 @@ function draw(){if(!cfg)return;const y=B.scrollTop;
         if(!cfg.layout[dst].includes(lid))cfg.layout[dst].push(lid);
       }
     }
-    if(parts[parts.length-1]==="mode")draw();
+    if(parts[parts.length-1]==="mode"||parts[parts.length-1]==="crown_index")draw();
   });
   B.querySelectorAll("[data-up]").forEach(el=>el.onchange=async()=>{const f=el.files[0];if(!f)return;S.textContent="Uploading...";
     try{const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f}),j=await r.json();put(cfg,el.dataset.up,j.path);S.textContent="Uploaded";draw()}
@@ -821,10 +852,10 @@ el.textContent=Math.round(n*(1-Math.pow(1-p,3))).toLocaleString();if(p<1)request
 const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
 if(reduced){d.querySelectorAll('.wpbg video').forEach(v=>{try{v.pause();v.removeAttribute('autoplay')}catch(e){}})}
 
+/* ---- Trophy marquee ---- */
 d.querySelectorAll('.car').forEach(car=>{
   const scroll=car.querySelector('.tps'),track=car.querySelector('.tps-track');
   if(!scroll||!track)return;
-
   const tip=document.createElement('div');tip.className='tt';document.body.appendChild(tip);
   let currentTp=null;
   const place=(cx,cy)=>{
@@ -855,7 +886,6 @@ d.querySelectorAll('.car').forEach(car=>{
     if(tp===currentTp){currentTp=null;tip.classList.remove('on')}
   });
   scroll.addEventListener('mousemove',e=>{if(currentTp)place(e.clientX,e.clientY)});
-
   const orig=track.innerHTML;
   track.innerHTML=orig+orig;
   let guard=0;
@@ -866,7 +896,6 @@ d.querySelectorAll('.car').forEach(car=>{
   const tilesPerCopy=(orig.match(/class="tp"/g)||[]).length;
   const copyWidth=tilesPerCopy*tileW;
   if(copyWidth<1)return;
-
   let x=-copyWidth,paused=false,last=performance.now();
   car.addEventListener('mouseenter',()=>paused=true);
   car.addEventListener('mouseleave',()=>paused=false);
@@ -878,20 +907,61 @@ d.querySelectorAll('.car').forEach(car=>{
   requestAnimationFrame(tick);
 });
 
-const ag=d.getElementById('achg'),agrid=d.getElementById('achgrid');
-if(ag&&agrid){
-  const rows=[...agrid.children];
-  const sort=(m)=>{
-    const s=rows.slice();
-    if(m==='dn')s.sort((a,b)=>(+b.dataset.date)-(+a.dataset.date));
-    else if(m==='do')s.sort((a,b)=>(+a.dataset.date)-(+b.dataset.date));
-    else if(m==='g')s.sort((a,b)=>a.dataset.game.localeCompare(b.dataset.game)||a.dataset.name.localeCompare(b.dataset.name));
-    else if(m==='n')s.sort((a,b)=>a.dataset.name.localeCompare(b.dataset.name));
-    s.forEach(r=>agrid.appendChild(r));
-  };
-  ag.addEventListener('change',()=>sort(ag.value));
+/* ---- Achievements: grouped, JSON-backed rendering ---- */
+const achDataEl=document.getElementById('achData');
+const achData=achDataEl?JSON.parse(achDataEl.textContent):[];
+const achg=document.getElementById('achg');
+const achgrid=document.getElementById('achgrid');
+const escH=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+function achRow(a){
+  const pic=a.icon?`<img src="${escH(a.icon)}" alt="${escH(a.name)}" loading="lazy">`:'<div class="ai">&#9733;</div>';
+  const dateMeta=a.date?` &middot; ${escH(a.date)}`:'';
+  const desc=a.desc?`<div class="muted">${escH(a.desc)}</div>`:'';
+  return `<div class="a">${pic}<div><b>${escH(a.name)}</b><div class="muted">${escH(a.game)}${dateMeta}</div>${desc}</div></div>`;
+}
+function renderAch(mode){
+  if(!achgrid)return;
+  if(!achData.length){
+    achgrid.innerHTML='<div class="muted" style="padding:20px;text-align:center">No achievements unlocked yet.</div>';
+    return;
+  }
+  let sorted=[...achData];
+  if(mode==='dn')sorted.sort((a,b)=>b.ts-a.ts);
+  else if(mode==='do')sorted.sort((a,b)=>a.ts-b.ts);
+  else if(mode==='g')sorted.sort((a,b)=>a.game.localeCompare(b.game)||a.name.localeCompare(b.name));
+  else if(mode==='n')sorted.sort((a,b)=>a.name.localeCompare(b.name));
+  if(mode==='g'){
+    const groups=new Map();
+    for(const a of sorted){if(!groups.has(a.game))groups.set(a.game,[]);groups.get(a.game).push(a)}
+    let html='';
+    for(const [game,items] of groups){
+      html+=`<h3 class="ach-group-h">${escH(game)}<span class="muted">${items.length} unlocked</span></h3>`;
+      html+='<div class="achs">'+items.map(achRow).join('')+'</div>';
+    }
+    achgrid.innerHTML=html;
+  } else if(mode==='dn'||mode==='do'){
+    const groups=new Map();
+    for(const a of sorted){
+      const yr=a.ts>0?new Date(a.ts*1000).getFullYear().toString():'Unknown';
+      if(!groups.has(yr))groups.set(yr,[]);
+      groups.get(yr).push(a);
+    }
+    let html='';
+    for(const [yr,items] of groups){
+      html+=`<h3 class="ach-group-h">${escH(yr)}<span class="muted">${items.length} unlocked</span></h3>`;
+      html+='<div class="achs">'+items.map(achRow).join('')+'</div>';
+    }
+    achgrid.innerHTML=html;
+  } else {
+    achgrid.innerHTML='<div class="achs">'+sorted.map(achRow).join('')+'</div>';
+  }
+}
+if(achg&&achgrid){
+  achg.addEventListener('change',()=>renderAch(achg.value));
+  renderAch(achg.value);
 }
 
+/* ---- Custom <select> widget ---- */
 const enhanceSelect=sel=>{
   if(!sel||sel.dataset.enhanced)return;
   sel.dataset.enhanced='1';
@@ -938,6 +1008,12 @@ def wid(cfg, i):
 
 def block_titles(cfg):
     t = dict(BUILTIN)
+    for k, v in (cfg.get("section_titles") or {}).items():
+        if v:
+            t[k] = v
+    fc = cfg.get("favorites_config") or {}
+    if fc.get("title"):
+        t["favorites"] = fc["title"]
     for i, w in enumerate(cfg["widgets"]):
         t[wid(cfg, i)] = w.get("title") or "Widget"
     for L in cfg.get("lists", []):
@@ -1062,9 +1138,26 @@ def render(cfg, games, out, embed, studio=False):
         return cache[f]
 
     P, T, S, ov = cfg["profile"], cfg["theme"], cfg["stat_overrides"], cfg["overrides"]
+    ST = cfg.get("section_titles") or {}
+    FC = cfg.get("favorites_config") or {}
+    WC = cfg.get("widget_config") or {}
+    try: fav_cols = max(1, min(10, int(FC.get("columns", 5))))
+    except (TypeError, ValueError): fav_cols = 5
+    try: fav_max = max(0, int(FC.get("max", 0)))
+    except (TypeError, ValueError): fav_max = 0
+    try: crown_idx = int(FC.get("crown_index", 0))
+    except (TypeError, ValueError): crown_idx = 0
+    try: recent_count = max(1, min(20, int(WC.get("recent_count", 5))))
+    except (TypeError, ValueError): recent_count = 5
+    try: trophy_count = max(1, min(200, int(WC.get("trophy_count", 30))))
+    except (TypeError, ValueError): trophy_count = 30
+
     games = {k: g for k, g in games.items() if not (ov.get(k) or ov.get(g["title"]) or {}).get("hide")}
     allg = sorted(games.values(), key=lambda g: -g["hours"])
     blocks = {}
+
+    def st(key, default):
+        return ST.get(key) or default
 
     def add(bid, title, body):
         if body:
@@ -1097,8 +1190,7 @@ def render(cfg, games, out, embed, studio=False):
         i = img(ic)
         inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy">' if i else '<div class="ai">&#9733;</div>'
         sub = esc(gt) + (" &middot; " + esc(dt) if dt else "")
-        attrs = f'data-name="{esc(str(n).lower())}" data-game="{esc(str(gt).lower())}" data-date="{dts}"'
-        return (f'<div class="a" {attrs}>{inner}<div><b>{esc(n)}</b><div class="muted">{sub}</div>'
+        return (f'<div class="a">{inner}<div><b>{esc(n)}</b><div class="muted">{sub}</div>'
                 f'{"<div class=muted>" + esc(d) + "</div>" if d else ""}</div></div>')
 
     cv = lambda g: 1.0 if g["done"] else (g["un"] / g["tot"] if g["tot"] else 0.0)
@@ -1124,10 +1216,19 @@ def render(cfg, games, out, embed, studio=False):
 
     unlocked = sorted(((x, gg) for gg in allg for x in gg["ach"] if x["unlocked"]), key=lambda t: -ts(t[0]["time"]))
 
-    favs = [f for f in (find(games, r) for r in cfg["favorites"]) if f] or allg[:5]
+    # ---- Favorites ----
+    favs = [f for f in (find(games, r) for r in cfg["favorites"]) if f]
+    if not favs:
+        favs = allg[:fav_max or 5]
+    elif fav_max > 0:
+        favs = favs[:fav_max]
     if favs:
-        add("favorites", "Favorite Games", '<div class="g5 pt">' + gcard(favs[0], crown=True)
-            + "".join(gcard(g) for g in favs[1:]) + "</div>")
+        fav_title = FC.get("title") or st("favorites", "Favorite Games")
+        grid_style = f'style="grid-template-columns:repeat({fav_cols},minmax(0,1fr))"'
+        cards = "".join(gcard(g, crown=(i == crown_idx and crown_idx >= 0)) for i, g in enumerate(favs))
+        add("favorites", fav_title, f'<div class="g5 pt" {grid_style}>{cards}</div>')
+
+    # ---- Trophies ----
     shown = []
     for ref in cfg["showcase_achievements"]:
         gk, _, an = ref.partition("|")
@@ -1136,7 +1237,7 @@ def render(cfg, games, out, embed, studio=False):
         if x:
             shown.append((x["name"], x.get("icon_path"), gg["title"]))
     if not shown:
-        shown = [(x["name"], x.get("icon_path"), gg["title"]) for x, gg in unlocked[:30]]
+        shown = [(x["name"], x.get("icon_path"), gg["title"]) for x, gg in unlocked[:trophy_count]]
     for c in cfg["custom_achievements"]:
         if c.get("title"):
             shown.append((c["title"], c.get("icon"), c.get("game", "")))
@@ -1147,19 +1248,24 @@ def render(cfg, games, out, embed, studio=False):
             inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy">' if i else "&#9733;"
             cells += f'<div class="tp" data-tt="{esc(n)}" data-ts="{esc(gt)}">{inner}</div>'
         dup = cells + cells
-        add("trophies", "Trophy Showcase",
+        add("trophies", st("trophies", "Trophy Showcase"),
             f'<div class="car"><div class="tps"><div class="tps-track">{dup}</div></div></div>')
+
     bio = P["bio"].strip()
     if bio and bio != "Write something about yourself.":
-        add("bio", "Bio", f'<div class="prose">{md(bio)}</div>')
-    st = cfg.get("setup") or {}
-    st_photo = st.get("photo") or ""
-    st_items = st.get("items") or []
+        add("bio", st("bio", "Bio"), f'<div class="prose">{md(bio)}</div>')
+    stp = cfg.get("setup") or {}
+    st_photo = stp.get("photo") or ""
+    st_items = stp.get("items") or []
     if img(st_photo):
-        add("setup_photo", "Setup", f'<img class="setimg" src="{img(st_photo)}" alt="Setup">')
-    rec = sorted((g for g in allg if g["last"]), key=lambda g: -ts(g["last"]))[:5]
+        add("setup_photo", st("setup_photo", "Setup"), f'<img class="setimg" src="{img(st_photo)}" alt="Setup">')
+
+    # ---- Recent ----
+    rec = sorted((g for g in allg if g["last"]), key=lambda g: -ts(g["last"]))[:recent_count]
     if rec:
-        add("recent", "Recent Games", '<div class="g5">' + "".join(gcard(g, date=True) for g in rec) + "</div>")
+        add("recent", st("recent", "Recent Games"), '<div class="g5">' + "".join(gcard(g, date=True) for g in rec) + "</div>")
+
+    # ---- Reviews ----
     rv = ""
     for r in cfg.get("reviews", []):
         g = find(games, r.get("game", ""))
@@ -1170,8 +1276,9 @@ def render(cfg, games, out, embed, studio=False):
                f'<span class="muted">{esc(r.get("date", ""))}</span>'
                f'<div class="stars">{"&#9733;" * n}{"&#9734;" * (5 - n)}</div><h4>{esc(r.get("headline", ""))}</h4>'
                f'<div class="prose">{md(r.get("text", ""))}</div></div></article>')
-    add("reviews", "Reviews", rv)
+    add("reviews", st("reviews", "Reviews"), rv)
 
+    # ---- Year ----
     yr = datetime.now().year
     played = sum(1 for g in allg if ts(g["last"]) > 0 and datetime.fromtimestamp(ts(g["last"])).year == yr)
     tot_a = sum(g["tot"] for g in allg)
@@ -1179,6 +1286,8 @@ def render(cfg, games, out, embed, studio=False):
     add("year", str(yr), '<div class="ov3">' + mini(played, "Played") + mini(fmt_n(tot_h / len(allg)) if allg else 0, "Avg. hours")
         + mini(f"{round(100 * n_ach / tot_a) if tot_a else 0}%", "Unlocked") + '</div>'
         '<button class="sbtn" data-t="games" type="button">Show games</button>')
+
+    # ---- Currently Playing ----
     cp = cfg["currently_playing"]
     g = find(games, cp["game"]) if cp["game"] else None
     if g:
@@ -1187,12 +1296,15 @@ def render(cfg, games, out, embed, studio=False):
         tro = f'<div class="muted">{TROPHY} {g["un"]} / {g["tot"]}</div>' if g["tot"] else ""
         note = f'<div class="muted">{esc(cp.get("note", ""))}</div>' if cp.get("note") else ""
         pic = f'<img src="{c}" alt="">' if c else ""
-        add("playing", "Currently Playing", f'<div class="cp">{pic}<div><b>{esc(g["title"])}</b>'
+        add("playing", st("playing", "Currently Playing"), f'<div class="cp">{pic}<div><b>{esc(g["title"])}</b>'
             f'<div class="muted">{CLOCK} {fmt_h(g["hours"])}</div>{tro}{note}</div></div>'
             + (f'<div class="bar"><i style="width:{pct}%"></i></div>' if g["tot"] else ""))
-    add("setup_list", "Setup", "".join(f'<div class="su"><b>{esc(i.get("value",""))}</b><span class="muted">{esc(i.get("label",""))}</span></div>'
-                                       for i in st_items))
 
+    add("setup_list", st("setup_list", "Setup"),
+        "".join(f'<div class="su"><b>{esc(i.get("value",""))}</b><span class="muted">{esc(i.get("label",""))}</span></div>'
+                for i in st_items))
+
+    # ---- Widgets ----
     for i, w in enumerate(cfg["widgets"]):
         if w.get("type") == "text":
             add(wid(cfg, i), w.get("title", ""), f'<div class="prose">{md(w.get("text", ""))}</div>' if w.get("text") else "")
@@ -1200,6 +1312,7 @@ def render(cfg, games, out, embed, studio=False):
             items = [it for it in w.get("items", []) if img(it.get("image"))]
             add(wid(cfg, i), w.get("title", ""), '<div class="g5 pt">' + "".join(gal(it) for it in items) + "</div>" if items else "")
 
+    # ---- Lists ----
     for L in cfg.get("lists", []):
         lid = L.get("id")
         if not lid:
@@ -1274,23 +1387,45 @@ def render(cfg, games, out, embed, studio=False):
             t, body = blocks[key]
             lists_tab_html += f'<section class="rv-on"><h2>{esc(t)}</h2>{body}</section>'
 
+    # ---- Games tab ----
     all_cards = "".join(gcard(g, name=True, attrs=f'data-name="{esc(g["title"].lower())}" data-h="{g["hours"]}" '
                               f'data-c="{cv(g):.3f}"') for g in allg)
     games_panel = ('<div class="tools"><input id="q" placeholder="Search games..."><select id="srt">'
                    '<option value="h">Most played</option><option value="n">Name</option><option value="c">Completion</option>'
                    f'</select></div><div class="g6" id="allg">{all_cards}</div>')
 
-    ach_rows = "".join(
+    # ---- Achievements tab: JSON-backed for grouped rendering ----
+    ach_limit = 2000
+    ach_slice = unlocked[:ach_limit]
+    truncated = len(unlocked) > ach_limit
+    ach_data = []
+    for x, gg in ach_slice:
+        ach_data.append({
+            "name": x["name"],
+            "game": gg["title"],
+            "desc": x.get("desc") or "",
+            "ts": ts(x.get("time")),
+            "icon": img(x.get("icon_path")),
+            "date": fmt_date(x.get("time")),
+        })
+    ach_json = json.dumps(ach_data, ensure_ascii=False).replace("<", "\\u003c")
+    fallback_rows = "".join(
         arow(x["name"], x.get("icon_path"), gg["title"], fmt_date(x.get("time")), x["desc"], ts(x.get("time")))
-        for x, gg in unlocked[:500])
+        for x, gg in ach_slice)
+    fallback_html = (f'<div class="achs">{fallback_rows}</div>' if fallback_rows
+                     else '<div class="muted" style="padding:20px;text-align:center">No achievements unlocked yet.</div>')
+    count_text = f'{len(unlocked):,} unlocked' + (f' (showing {ach_limit:,})' if truncated else '')
     ach_panel = ('<div class="tools">'
-                 '<select id="achg" aria-label="Sort achievements">'
+                 '<select id="achg" aria-label="Group achievements">'
                  '<option value="dn">Newest first</option>'
                  '<option value="do">Oldest first</option>'
                  '<option value="g">By game</option>'
                  '<option value="n">By name</option>'
-                 '</select></div>'
-                 f'<div class="achs" id="achgrid">{ach_rows}</div>')
+                 '</select>'
+                 f'<span class="muted" style="align-self:center;margin-left:auto">{count_text}</span>'
+                 '</div>'
+                 f'<div id="achgrid">{fallback_html}</div>'
+                 f'<script type="application/json" id="achData">{ach_json}</script>')
 
     stats_panel = build_stats(allg, unlocked, n_ach, tot_h, done_n, tot_a)
 
@@ -1304,18 +1439,14 @@ def render(cfg, games, out, embed, studio=False):
 
     lists_panel = f'<div class="panel" data-p="lists" hidden>{lists_tab_html}</div>' if lists_tab_html else ""
 
-    # ---- Wallpaper & dimming ----
+    # ---- Wallpaper ----
     wp_raw = T.get("wallpaper") or ""
     wp_is_video = bool(wp_raw) and is_video_path(wp_raw)
     wp = img(wp_raw) if wp_raw else ""
-    try:
-        dim = max(0, min(100, int(T.get("wallpaper_dim", 65))))
-    except (TypeError, ValueError):
-        dim = 65
-    try:
-        page_op = max(0, min(100, int(T.get("page_opacity", 0))))
-    except (TypeError, ValueError):
-        page_op = 0
+    try: dim = max(0, min(100, int(T.get("wallpaper_dim", 65))))
+    except (TypeError, ValueError): dim = 65
+    try: page_op = max(0, min(100, int(T.get("page_opacity", 0))))
+    except (TypeError, ValueError): page_op = 0
     dim_lo = min(1.0, dim * 0.70 / 100.0)
     dim_hi = min(1.0, dim * 1.10 / 100.0)
     overlay_css = f"linear-gradient(rgba(0,0,0,{dim_lo:.3f}),rgba(0,0,0,{dim_hi:.3f}))"
@@ -1351,9 +1482,9 @@ def render(cfg, games, out, embed, studio=False):
     )
 
 
-def build(cfg, embed=False, dest=None, studio=False):
+def build(cfg, embed=False, dest=None, studio=False, out_dir=None):
     games = finalize(cfg, load_games(cfg))
-    out = Path(cfg["output_dir"])
+    out = Path(out_dir or cfg["output_dir"])
     out = out if out.is_absolute() else HERE / out
     if dest:
         doc = render(cfg, games, out, True, studio=False)
@@ -1363,6 +1494,7 @@ def build(cfg, embed=False, dest=None, studio=False):
     shutil.rmtree(out / "assets", ignore_errors=True)
     out.mkdir(parents=True, exist_ok=True)
     (out / "index.html").write_text(render(cfg, games, out, False, studio=studio), encoding="utf-8")
+    (out / ".nojekyll").touch()
     print(f"Built {out / 'index.html'} ({len(games)} games)")
     return out
 
@@ -1387,7 +1519,8 @@ def clean(cfg):
 def serve_studio():
     import urllib.parse, traceback
     cfg = load_cfg()
-    out = build(cfg, studio=True)
+    PREVIEW = HERE / "preview"
+    out = build(cfg, studio=True, out_dir=PREVIEW)
     up = HERE / "uploads"
 
     class StudioHandler(http.server.SimpleHTTPRequestHandler):
@@ -1415,7 +1548,7 @@ def serve_studio():
             if self.path == "/api/save":
                 try:
                     saved = save_cfg(clean(json.loads(raw.decode("utf-8"))))
-                    build(saved, studio=True)
+                    build(saved, studio=True, out_dir=PREVIEW)
                     return self._json(200, {"ok": True})
                 except Exception as e:
                     traceback.print_exc()
@@ -1437,6 +1570,86 @@ def serve_studio():
     http.server.ThreadingHTTPServer(("127.0.0.1", 8000), StudioHandler).serve_forever()
 
 
+def git(*args, live=False):
+    if live:
+        return subprocess.run(["git", *args], cwd=str(HERE)).returncode, ""
+    r = subprocess.run(["git", *args], cwd=str(HERE), capture_output=True, text=True)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def repo_ok():
+    """True only if THIS folder is the root of a git repo (not just inside some parent repo)."""
+    rc, top = git("rev-parse", "--show-toplevel")
+    return rc == 0 and Path(top).resolve() == HERE
+
+
+def pages_url():
+    rc, url = git("remote", "get-url", "origin")
+    m = re.search(r"github\.com[:/]([^/]+)/(.+?)(?:\.git)?/?$", url) if rc == 0 else None
+    if not m:
+        return ""
+    user, repo = m.group(1).lower(), m.group(2)
+    return f"https://{user}.github.io/" + ("" if repo.lower() == f"{user}.github.io" else repo + "/")
+
+
+GITIGNORE = "preview/\nsite/\n__pycache__/\n*.bak*\nshrine_export.html\n"
+NO_GIT = ("Git isn't installed (or not on PATH). Install it from https://git-scm.com/download/win, "
+          "reopen the terminal, then run this again.")
+NOT_REPO = ("This folder isn't a git repo yet. One-time fix:\n"
+            "  1. On github.com create a NEW PUBLIC repo (leave README/.gitignore/license unchecked)\n"
+            "  2. python shrine.py setup https://github.com/YOURNAME/YOURREPO.git\n"
+            "  3. python shrine.py update")
+
+
+def setup_repo(url=""):
+    if shutil.which("git") is None:
+        sys.exit(NO_GIT)
+    if not repo_ok():
+        git("init")
+        git("symbolic-ref", "HEAD", "refs/heads/main")
+        print("Created a new git repo in this folder.")
+    if url:
+        rc, _ = git("remote", "get-url", "origin")
+        git("remote", "set-url" if rc == 0 else "add", "origin", url)
+        print("Remote 'origin' ->", url)
+    elif git("remote", "get-url", "origin")[0] != 0:
+        sys.exit("No GitHub URL given. Usage: python shrine.py setup https://github.com/YOURNAME/YOURREPO.git")
+    print("Done. Now run: python shrine.py update")
+
+
+def publish(cfg):
+    if shutil.which("git") is None:
+        sys.exit(NO_GIT)
+    if not repo_ok():
+        sys.exit(NOT_REPO)
+    if git("remote", "get-url", "origin")[0] != 0:
+        sys.exit("No GitHub remote is set. Run: python shrine.py setup https://github.com/YOURNAME/YOURREPO.git")
+    out = build(cfg)
+    ig = HERE / ".gitignore"
+    if not ig.exists():
+        ig.write_text(GITIGNORE, encoding="utf-8")
+    git("add", "-A")
+    rc, msg = git("commit", "-m", "Update Shrine " + datetime.now().strftime("%Y-%m-%d %H:%M"))
+    if rc != 0 and "nothing to commit" not in msg:
+        print(msg)
+        if "tell me who you are" in msg or "empty ident" in msg:
+            print('\nGit needs to know who you are (one time). Run these, then update again:\n'
+                  '  git config --global user.name "yourname"\n  git config --global user.email "you@example.com"')
+        sys.exit(1)
+    print("Committed the new build." if rc == 0 else "Nothing changed since the last update.")
+    if git("push", "-u", "origin", "HEAD", live=True)[0] != 0:
+        sys.exit("\nPush failed. If it says 'rejected', run: git pull --rebase   and then update again.\n"
+                 "If it asked for a login and failed, sign in to GitHub when the popup appears.")
+    url = pages_url()
+    print("\nPushed! GitHub Pages takes ~1 minute to refresh." + (f"\nYour site: {url}" if url else ""))
+    try:
+        rel = out.resolve().relative_to(HERE)
+        if str(rel) != "docs":
+            print(f"NOTE: Pages must be set to serve the '{rel}' folder; GitHub only offers / (root) or /docs.")
+    except ValueError:
+        print("NOTE: output_dir is outside this repo, so nothing from it was pushed. Set output_dir to \"docs\".")
+
+
 def inspect(cfg):
     d = lyma_dir(cfg)
     print("Lymalink dir:", d, "(exists)" if d.exists() else "(NOT FOUND)")
@@ -1455,7 +1668,9 @@ def main():
     cmd = sys.argv[1] if len(sys.argv) > 1 else ""
     if cmd == "init":
         return init()
-    if cmd not in ("inspect", "games", "build", "serve", "export", "publish"):
+    if cmd == "setup":
+        return setup_repo(sys.argv[2] if len(sys.argv) > 2 else "")
+    if cmd not in ("inspect", "games", "build", "serve", "export", "publish", "update"):
         return print(__doc__)
     cfg = load_cfg()
     if cmd == "inspect":
@@ -1469,12 +1684,8 @@ def main():
         build(cfg, dest=HERE / "shrine_export.html")
     elif cmd == "serve":
         serve_studio()
-    elif cmd == "publish":
-        out = build(cfg)
-        run = lambda *a: subprocess.run(["git", "-C", str(out), *a])
-        run("add", "-A")
-        run("commit", "-m", "Update Shrine " + datetime.now().strftime("%Y-%m-%d %H:%M"))
-        run("push")
+    elif cmd in ("publish", "update"):
+        publish(cfg)
 
 
 if __name__ == "__main__":

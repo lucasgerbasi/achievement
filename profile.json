@@ -1,6 +1,6 @@
 {
   "lymalink_dir": "%APPDATA%/Lymalink",
-  "output_dir": "site",
+  "output_dir": "docs",
   "profile": {
     "name": "Lugerp",
     "title": "epicsauce",
@@ -19,7 +19,7 @@
     "text": "#f2f2f2",
     "muted": "#8a8a90",
     "accent": "#ffffff",
-    "wallpaper": "https://community.cloudflare.steamstatic.com/economy/image/a0b44yVZG6xneuQqGEgxNyzAxlmouy8Ipo0bUlJjRDfF9dQS1eD3AHU-t8xnioHyGdqSZpgsmMIM6FMEdwCWVqs-oVVmjk8HynPaaM29EfCQ8Gj6_NtVFaGKseP8iMG9_3ZVi8wmPIUZI4Hp-eqiA4os6Vg",
+    "wallpaper": "https://cdn.cloudflare.steamstatic.com/steamcommunity/public/images/items/625960/79cf4e6dee042e7b41100106495437c038e5ec26.webm",
     "wallpaper_dim": 65,
     "page_opacity": 50,
     "music": "",
@@ -30,13 +30,28 @@
   "stat_overrides": {},
   "favorites": [
     "294100",
-    "230410",
     "238960",
+    "230410",
     "108600",
+    "custom:Osu",
     "custom:Minecraft"
   ],
+  "favorites_config": {
+    "title": "Favorite Games",
+    "columns": 6,
+    "max": 0,
+    "crown_index": 0
+  },
+  "section_titles": {
+    "setup_list": "",
+    "setup_photo": "drooling cyat"
+  },
+  "widget_config": {
+    "recent_count": 5,
+    "trophy_count": 30
+  },
   "currently_playing": {
-    "game": "4778330",
+    "game": "custom:Osu",
     "note": ""
   },
   "showcase_achievements": [],
@@ -47,6 +62,14 @@
       "hours": 0,
       "source": "Standalone",
       "cover": "https://cdn2.steamgriddb.com/thumb/1a22f0ef3aec25d1cb15d26895d13b88.jpg",
+      "completed": false,
+      "achievements": []
+    },
+    {
+      "title": "Osu",
+      "hours": 623,
+      "source": "Standalone",
+      "cover": "https://cdn2.steamgriddb.com/thumb/79bd2e9fd8400fb610d59e4f0e1019f3.jpg",
       "completed": false,
       "achievements": []
     }
@@ -71,8 +94,9 @@
           "crown": true
         },
         {
-          "image": "",
-          "caption": ""
+          "image": "https://i.imgur.com/Yn7Mz3a.png",
+          "caption": "Leshy",
+          "crown": false
         }
       ],
       "id": "w0"
