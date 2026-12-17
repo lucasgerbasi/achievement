@@ -11,10 +11,10 @@ Shrine - personal gamer profile generator. Python 3.8+, standard library only.
   python shrine.py update     build + commit + push to GitHub Pages (same as publish; this is what update.bat runs)
   python shrine.py setup URL  one-time: turn this folder into a git repo that pushes to URL
 """
-import base64, functools, hashlib, html, http.server, json, mimetypes, os, re
-import copy, shutil, sqlite3, subprocess, sys, tempfile, threading
+import base64, hashlib, html, http.server, json, mimetypes, os, re
+import copy, shutil, sqlite3, subprocess, sys, tempfile, threading, time, urllib.parse, urllib.request
 from collections import Counter
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -46,6 +46,7 @@ DEFAULT = {
     "reviews": [],
     "lists": [],
     "layout": {"main": [], "side": [], "hidden": []},
+    "site": {"url": "", "cname": "", "lang": "en", "noindex": False, "footer": True, "localize_images": True, "self_host_fonts": True},
     "db_mapping": {},
 }
 
@@ -71,10 +72,28 @@ def merge(base, new):
 def load_cfg():
     if not CONFIG.exists():
         init()
-    return merge(DEFAULT, json.loads(CONFIG.read_text(encoding="utf-8")))
+    try:
+        return merge(DEFAULT, json.loads(CONFIG.read_text(encoding="utf-8")))
+    except ValueError as e:
+        sys.exit(f"profile.json has a typo ({e}).\nFix it, or copy a recent file from the 'backups' folder over it, then run this again.")
+
+
+def backup_cfg():
+    """Keep rolling copies of profile.json (one every 2+ minutes while editing, newest 30)."""
+    if not CONFIG.exists():
+        return
+    d = HERE / "backups"
+    d.mkdir(exist_ok=True)
+    fs = sorted(d.glob("profile-*.json"))
+    if fs and time.time() - fs[-1].stat().st_mtime < 120:
+        return
+    shutil.copy2(CONFIG, d / f"profile-{datetime.now():%Y%m%d-%H%M%S}.json")
+    for old in sorted(d.glob("profile-*.json"))[:-30]:
+        old.unlink()
 
 
 def save_cfg(new_cfg):
+    backup_cfg()
     merged = merge(DEFAULT, new_cfg)
     CONFIG.write_text(json.dumps(merged, indent=2), encoding="utf-8")
     return merged
@@ -377,9 +396,12 @@ def finalize(cfg, games):
             } for a in v.get("achievements", [])],
             "done": v.get("completed", False),
         }
+        for f in ("cover_x", "cover_y"):
+            if f in v:
+                games[k][f] = v[f]
     for k, g in games.items():
         o = cfg["overrides"].get(k) or cfg["overrides"].get(g["title"]) or {}
-        g.update({f: o[f] for f in ("title", "hours", "source", "cover") if f in o})
+        g.update({f: o[f] for f in ("title", "hours", "source", "cover", "cover_x", "cover_y") if f in o})
         g["tot"] = len(g["ach"])
         g["un"] = sum(1 for x in g["ach"] if x["unlocked"])
         g["done"] = o.get("completed", g.get("done", g["tot"] > 0 and g["un"] == g["tot"]))
@@ -603,6 +625,30 @@ html{scrollbar-color:color-mix(in srgb,var(--text) 20%,transparent) transparent;
 .studio-body::-webkit-scrollbar-thumb:hover{background:rgba(255,255,255,.3);background-clip:padding-box}
 
 img,video{max-width:100%}
+::selection{background:var(--accent);color:var(--bg)}
+html{scrollbar-color:color-mix(in srgb,var(--text) 28%,transparent) transparent;-webkit-tap-highlight-color:transparent}
+h1,h2,h3{text-wrap:balance}.prose,.bio{text-wrap:pretty}
+@media print{.tabs,audio,.wpbg,.gm,.edit,.foot{display:none!important}.page{zoom:1!important}}
+.prose,.nm,.cap b,.cap span,.ga b,.a b,h1,.bio,.su b,.hl b{overflow-wrap:anywhere}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.gw:focus-visible .gc{border-color:var(--accent)}.car:focus-within .tps-track{animation-play-state:paused}
+.gw[data-gk]{cursor:pointer}
+.foot{margin-top:50px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:10.5px;text-align:center}
+.hl{display:flex;justify-content:space-between;gap:10px;padding:8px 0;border-bottom:1px solid var(--line);font-size:11.5px}.hl span{color:var(--muted)}
+.bars{display:flex;align-items:flex-end;gap:3px;height:54px;margin:12px 0 8px}.bars i{flex:1;background:var(--text);opacity:.75;border-radius:2px 2px 0 0;min-height:3px;transition:opacity .2s}.bars i:hover{opacity:1}
+.fchips{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-bottom:16px}
+.fchips button,.gmf button{background:none;border:1px solid var(--line);color:var(--muted);padding:4px 11px;border-radius:999px;cursor:pointer;font-size:11px}
+.fchips button.on,.gmf button.on{color:var(--text);border-color:var(--text)}.fchips .muted{margin-left:auto}
+html.nosc{overflow:hidden}
+.gm{position:fixed;inset:0;background:rgba(0,0,0,.72);display:flex;align-items:center;justify-content:center;z-index:200;animation:fade .2s}
+.gmb{position:relative;width:min(720px,94vw);max-height:88vh;overflow:auto;background:var(--card);color:var(--text);border:var(--bw,1px) solid var(--bd,var(--line));border-radius:var(--r);padding:20px;animation:up .3s cubic-bezier(.2,.7,.2,1)}
+.gmx{position:absolute;top:8px;right:12px;background:none;border:0;font-size:26px;line-height:1;color:var(--muted);cursor:pointer}
+.gmh{display:flex;gap:16px;align-items:flex-start;margin-bottom:6px;padding-right:24px}.gmh img{width:96px;aspect-ratio:3/4;object-fit:cover;border-radius:var(--r);flex:none}
+.gmh h3{font-size:18px;margin:0 0 4px}.gmp{height:4px;background:var(--line);border-radius:2px;margin:10px 0 6px;overflow:hidden}
+.gmp i{display:block;height:100%;background:var(--text);transform-origin:left;animation:fill 1s cubic-bezier(.2,.7,.2,1) both}
+.gmf{display:flex;gap:6px;margin:12px 0}.gml{display:grid;gap:8px}
+.ga{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid var(--line);border-radius:var(--r)}
+.ga img,.ga .gi{width:44px;height:44px;border-radius:4px;object-fit:cover;flex:none;background:#000;display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.ga.lk{opacity:.55}.ga b{display:block;line-height:1.25}
 .gc,.a,.tp,.tier-row{box-shadow:var(--sh,none)}
 body.bgs-gradient .page{background-image:radial-gradient(900px 500px at 10% -10%,color-mix(in srgb,var(--accent) 16%,transparent),transparent 60%),radial-gradient(700px 400px at 100% 0,color-mix(in srgb,var(--accent) 10%,transparent),transparent 60%)}
 body.bgs-grid .page{background-image:linear-gradient(color-mix(in srgb,var(--text) 5%,transparent) 1px,transparent 1px),linear-gradient(90deg,color-mix(in srgb,var(--text) 5%,transparent) 1px,transparent 1px);background-size:28px 28px}
@@ -651,6 +697,7 @@ padding:10px;display:grid;gap:8px;min-width:0}
 STUDIO_JS = r"""
 <script>
 (()=>{
+const api=(u,o={})=>fetch(u,{...o,headers:{...(o.headers||{}),"X-Shrine":"1"}});
 const $=s=>document.querySelector(s),D=$("#studioDrawer"),B=$("#studioBody"),S=$("#studioStatus"),SEP="\u00a6";
 let cfg=null,G=[],TT={},tab="profile",sel="",DEF={},ASSETS=null;
 const E=v=>String(v??"").replace(/&/g,"&amp;").replace(/"/g,"&quot;").replace(/</g,"&lt;");
@@ -659,7 +706,8 @@ const put=(o,p,v)=>{const k=p.split(SEP);let c=o;k.slice(0,-1).forEach(x=>{if(c[
 const P=(...a)=>a.join(SEP);
 const F=(l,p,t="text",ph="")=>`<label class="fld">${l}<input type="${t}" data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="${E(ph)}"${t==="color"?' style="height:34px;padding:2px"':""}></label>`;
 const TA=(l,p)=>`<label class="fld">${l}<textarea data-p="${E(p)}">${E(get(cfg,p))}</textarea></label>`;
-const IM=(l,p)=>`<div class="fld">${l}<div class="upl">${thumb(get(cfg,p))}<input data-p="${E(p)}" value="${E(get(cfg,p))}" placeholder="path, URL or upload"><button class="btn" type="button" data-act="browse" data-a="${E(p)}">Browse</button><label class="btn">Upload<input type="file" accept="image/*,audio/*,video/*" hidden data-up="${E(p)}"></label></div></div>`;
+const IM=(l,p)=>`<div class="fld">${l}<div class="upl">${thumb(get(cfg,p))}<input data-p="${E(p)}" data-im="1" autocomplete="off" spellcheck="false" value="${E(get(cfg,p))}" placeholder="path, URL or upload"><button class="btn" type="button" data-act="browse" data-a="${E(p)}">Browse</button><label class="btn">Upload<input type="file" accept="image/*,audio/*,video/*" hidden data-up="${E(p)}"></label></div></div>`;
+const mvb=(path,i)=>`<span class="acts">${btn("\u2191","mv",path+"|"+i+"|-1")}${btn("\u2193","mv",path+"|"+i+"|1")}</span>`;
 const btn=(t,a,x="")=>`<button class="btn" type="button" data-act="${a}" data-a="${E(x)}">${t}</button>`;
 const arr=v=>Array.isArray(v)?v:[];
 const gAll=(cur,lib)=>{
@@ -672,9 +720,12 @@ const gAll=(cur,lib)=>{
 const listTitle=k=>{const g=G.find(x=>x.key===k)||arr(cfg.custom_games).find(x=>"custom:"+x.title===k);return g?g.title:k};
 const tri=(l,p)=>{const v=get(cfg,p);return `<label class="fld">${l}<select data-p="${E(p)}" data-tri="1"><option value="">Auto (from Lymalink)</option><option value="true"${v===true?" selected":""}>Yes</option><option value="false"${v===false?" selected":""}>No</option></select></label>`};
 const chk=(l,p)=>`<label class="fld"><span><input type="checkbox" data-p="${E(p)}"${get(cfg,p)?" checked":""}> ${l}</span></label>`;
-const R=(l,p,a,b,st=1)=>{const v=get(cfg,p);return `<label class="fld">${l}<span class="rng"><input type="range" min="${a}" max="${b}" step="${st}" data-p="${E(p)}" value="${E(v===""||v==null?a:v)}"><output>${E(v??"")}</output></span></label>`};
+const R=(l,p,a,b,st=1,def)=>{const v=get(cfg,p),e=v===""||v==null;return `<label class="fld">${l}<span class="rng"><input type="range" min="${a}" max="${b}" step="${st}" data-p="${E(p)}" value="${E(e?(def??a):v)}"><output>${E(e?(def??""):v)}</output></span></label>`};
 const O=(l,p,a)=>{const v=String(get(cfg,p)||a[0][0]);return `<label class="fld">${l}<select data-p="${E(p)}">${a.map(x=>`<option value="${x[0]}"${x[0]===v?" selected":""}>${x[1]}</option>`).join("")}</select></label>`};
-const thumb=v=>{v=String(v||"");if(!v)return"";const s=/^(https?:|data:)/.test(v)?v:/^uploads\//.test(v)?"/"+v:"";return s&&!/\.(webm|mp4|ogv|mov|m4v|mp3|wav|ogg)(\?|$)/i.test(s)?`<img class="thumb" src="${E(s)}" alt="">`:""};
+const thumbSrc=v=>{v=String(v||"");if(!v)return"";if(/^(https?:|data:)/.test(v))return v;if(/^uploads\//.test(v))return "/"+v;if(/^([A-Za-z]:[\\/]|\/)/.test(v))return "/api/img?p="+encodeURIComponent(v);return ""};
+const thumb=v=>{const s=thumbSrc(v);return s&&!/\.(webm|mp4|ogv|mov|m4v|mp3|wav|ogg)(\?|$)/i.test(String(v))?`<img class="thumb" src="${E(s)}" alt="">`:""};
+const cfp=(px,py,src)=>{const x=get(cfg,px),y=get(cfg,py),s=thumbSrc(src),px_=x===""||x==null?50:x,py_=y===""||y==null?50:y;
+  return `<div class="cfp-wrap"><div class="cfp">${s?`<img src="${E(s)}" alt="" style="object-position:${px_}% ${py_}%">`:'<span class="muted">No cover</span>'}</div><div>${R("Focus left / right (%)",px,0,100,1,50)}${R("Focus up / down (%)",py,0,100,1,50)}</div></div>`};
 const FONTS=[["","Default (Inter)"],["Space Grotesk","Space Grotesk"],["DM Sans","DM Sans"],["Rajdhani","Rajdhani"],["Chakra Petch","Chakra Petch"],["JetBrains Mono","JetBrains Mono"],["Nunito","Nunito"],["Quicksand","Quicksand"],["Playfair Display","Playfair Display"],["Cinzel","Cinzel"],["Oswald","Oswald"],["Lora","Lora"]];
 const PRE={
 reference:{label:"Reference",background:"#0a0a0b",card:"#111113",text:"#f2f2f2",muted:"#8a8a90",accent:"#ffffff",font_name:"",radius:4,border_width:1,border_color:"",shadow:"none",bg_style:"solid"},
@@ -690,11 +741,11 @@ const T={
 profile:()=>{
   const max=Math.max(0,Number((cfg.favorites_config||{}).max)||0);
   const crownIdx=Number((cfg.favorites_config||{}).crown_index)||0;
-  return `${F("Display name",P("profile","name"))}${F("Title badge",P("profile","title"))}${TA("Bio",P("profile","bio"))}${IM("Avatar",P("profile","avatar"))}
+  return `${cfg.profile.name==="Your Name"?'<div class="tip">Welcome! Set your name and avatar, pick some favorite games, then press <b>Publish to site</b> at the top.</div>':""}${F("Display name",P("profile","name"))}${F("Title badge",P("profile","title"))}${TA("Bio",P("profile","bio"))}${IM("Avatar",P("profile","avatar"))}
 <b>Avatar frame</b>
 <div class="row2">${O("Style",P("profile","frame","style"),[["spin","Spinning ring"],["solid","Solid ring"],["glow","Pulsing glow"],["rainbow","Rainbow"],["dual","Double ring"],["none","No ring"],["image","Image frame only"]])}${O("Shape",P("profile","frame","shape"),[["circle","Circle"],["rounded","Rounded square"],["square","Square"]])}</div>
 ${F("Ring color (blank = theme text color)",P("profile","frame","color"),"color")}${IM("Frame image (transparent PNG drawn over the avatar)",P("profile","frame","image"))}
-<b>Links</b>${arr(cfg.profile.links).map((l,i)=>`<div class="mini-card"><div class="row2">${F("Label",P("profile","links",i,"label"))}${F("URL",P("profile","links",i,"url"))}</div>${btn("Remove","dl",i)}</div>`).join("")}${btn("+ Link","al")}
+<b>Links</b>${arr(cfg.profile.links).map((l,i)=>`<div class="mini-card"><div class="row2">${F("Label",P("profile","links",i,"label"))}${F("URL",P("profile","links",i,"url"))}</div>${mvb(P("profile","links"),i)}${btn("Remove","dl",i)}</div>`).join("")}${btn("+ Link","al")}
 <b>Header stats</b><div class="muted">Leave blank for automatic.</div><div class="row2">${F("Games",P("stat_overrides","games"))}${F("100%",P("stat_overrides","completed"))}${F("Achievements",P("stat_overrides","achievements"))}${F("Hours",P("stat_overrides","hours"))}</div>
 <b>Currently playing</b><label class="fld">Game<select data-p="${P("currently_playing","game")}"><option value="">None</option>${gAll(cfg.currently_playing.game)}</select></label>${F("Note",P("currently_playing","note"))}
 <b>Favorites display</b>
@@ -722,15 +773,20 @@ ${IM("Wallpaper — image, animated gif, or video (webm/mp4)",P("theme","wallpap
 <div class="muted" style="margin-top:-4px"><b>Dimming</b> darkens the wallpaper overlay. <b>Center page opacity</b>: 0 = wallpaper shows through the content column, 100 = solid column (works for image, gif, and video wallpapers).</div>
 ${IM("Background music",P("theme","music"))}`,
 layout:()=>{const L=cfg.layout||(cfg.layout={main:[],side:[],hidden:[]});["main","side","hidden"].forEach(k=>{if(!Array.isArray(L[k]))L[k]=[]});
- const zone=(k,n)=>`<div class="zone" data-l="${k}"><div class="zt">${n}</div>${L[k].map((id,i)=>`<div class="chip" draggable="true" data-l="${k}" data-i="${i}"><span class="grip">\u283f</span>${E(TT[id]||id)}</div>`).join("")||'<div class="muted zh">Drop sections here</div>'}</div>`;
- return `<div class="muted">Drag sections to reorder them, or drop them into another column. Drop on <b>Hidden</b> to hide a section.</div><div class="lay"><div class="zwrap">${zone("main","Main column")}${zone("side","Side column")}</div>${zone("hidden","Hidden")}</div>${btn("Reset layout to default","lyreset")}`},
+ const zone=(k,n)=>`<div class="zone" data-l="${k}"><div class="zt">${n}</div>${L[k].map((id,i)=>`<div class="chip" draggable="true" data-l="${k}" data-i="${i}"><span class="grip">\u283f</span><span class="ct">${E(TT[id]||id)}</span></div>`).join("")||'<div class="muted zh">Drop sections here</div>'}</div>`;
+ return `<div class="muted">Drag sections to reorder them, or drop them into another column. Drop on <b>Hidden</b> to hide a section.</div><input id="lf" class="cf" placeholder="Filter sections..." style="width:100%"><div class="lay"><div class="zwrap">${zone("main","Main column")}${zone("side","Side column")}</div>${zone("hidden","Hidden")}</div>${btn("Reset layout to default","lyreset")}`},
 games:()=>{const g=G.find(x=>x.key===sel);
 return `<div class="mini-card" data-keep="1"><strong>Edit a library game</strong><input id="gf" placeholder="Filter..."><select id="gsel" size="7">${G.filter(x=>!x.key.startsWith("custom:")).map(x=>`<option value="${E(x.key)}"${x.key===sel?" selected":""}>${E(x.title)}</option>`).join("")}</select></div>`
-+(g?`<div class="mini-card" data-open="1"><strong>${E(g.title)}</strong>${F("Title",P("overrides",sel,"title"),"text",g.title)}${F("Hours",P("overrides",sel,"hours"),"number",g.hours)}${IM("Cover art",P("overrides",sel,"cover"))}${tri("100% completed",P("overrides",sel,"completed"))}${chk("Hide from profile",P("overrides",sel,"hide"))}${btn("Reset to Lymalink","rs")}<div class="muted">Anything you set here is locked: Lymalink syncs never overwrite it.</div></div>`:'<div class="muted">Pick a game, or hover a poster on the page and click the pencil.</div>')
++(g?`<div class="mini-card" data-open="1"><strong>${E(g.title)}</strong>${F("Title",P("overrides",sel,"title"),"text",g.title)}${F("Hours",P("overrides",sel,"hours"),"number",g.hours)}${IM("Cover art",P("overrides",sel,"cover"))}${cfp(P("overrides",sel,"cover_x"),P("overrides",sel,"cover_y"),get(cfg,P("overrides",sel,"cover"))||(G.find(x=>x.key===sel)||{}).cover)}${tri("100% completed",P("overrides",sel,"completed"))}${chk("Hide from profile",P("overrides",sel,"hide"))}${btn("Reset to Lymalink","rs")}<div class="muted">Anything you set here is locked: Lymalink syncs never overwrite it.</div></div>`:'<div class="muted">Pick a game, or hover a poster on the page and click the pencil.</div>')
 +`<b id="customGamesSection">Custom games</b><div class="muted" style="margin-top:-6px;margin-bottom:4px">Custom games show up in the library, favorites, and lists.</div>`
-+arr(cfg.custom_games).map((c,i)=>`<div class="mini-card" data-cg="${i}">${F("Title",P("custom_games",i,"title"))}<div class="row2">${F("Hours",P("custom_games",i,"hours"),"number")}${F("Source",P("custom_games",i,"source"))}</div>${IM("Cover art",P("custom_games",i,"cover"))}${chk("100% completed",P("custom_games",i,"completed"))}${btn("Remove","dc",i)}</div>`).join("")+btn("+ Custom game","ac")},
++arr(cfg.custom_games).map((c,i)=>`<div class="mini-card" data-cg="${i}">${F("Title",P("custom_games",i,"title"))}<div class="row2">${F("Hours",P("custom_games",i,"hours"),"number")}${F("Source",P("custom_games",i,"source"))}</div>${IM("Cover art",P("custom_games",i,"cover"))}${cfp(P("custom_games",i,"cover_x"),P("custom_games",i,"cover_y"),c.cover)}${chk("100% completed",P("custom_games",i,"completed"))}${mvb(P("custom_games"),i)}${btn("Remove","dc",i)}</div>`).join("")+btn("+ Custom game","ac")},
+site:()=>`<div class="muted">Settings for the published website.</div>
+<b>Address and search engines</b>${F("Site address",P("site","url"),"text","https://yourname.github.io/repo")}<div class="muted">Used for link previews (Discord, Twitter) and search engines.</div>${F("Custom domain (optional)",P("site","cname"),"text","profile.example.com")}${F("Language code",P("site","lang"),"text","en")}${chk("Ask search engines not to list my profile",P("site","noindex"))}
+<b>Page</b>${chk('Show "Last updated" footer',P("site","footer"))}
+<b>Reliability</b>${chk("Download remote images into the site so links can't break",P("site","localize_images"))}${chk("Self-host fonts (faster, no Google requests)",P("site","self_host_fonts"))}
+<b>Backups</b><div class="muted">Your settings are backed up automatically every few minutes while you edit.</div>${btn("Restore a backup...","backups")}`,
 assets:()=>{if(!ASSETS){loadAssets().then(draw);return '<div class="muted">Loading...</div>'}const used=JSON.stringify(cfg);
- return `<div class="adrop">Drop files here, or <label class="btn">Choose files<input type="file" multiple hidden data-multi="1"></label></div><div class="muted">Everything you have uploaded. Use the Browse button on any image field to reuse a file. Identical files are only stored once.</div><div class="agrid">${ASSETS.map(a=>assetCard(a,used,false)).join("")||'<div class="muted">No uploads yet</div>'}</div>`},
+ return `<div class="adrop">Drop files here, or <label class="btn">Choose files<input type="file" multiple hidden data-multi="1"></label></div><div class="muted">Everything you have uploaded. Use the Browse button on any image field to reuse a file. Identical files are only stored once.</div>${btn("Delete all unused files","cleanup")}<div class="agrid">${ASSETS.map(a=>assetCard(a,used,false)).join("")||'<div class="muted">No uploads yet</div>'}</div>`},
 lists:()=>{
   return `<div class="muted" style="margin-bottom:8px">Three modes: <b>Flat</b> (grid), <b>Ranked</b> (#1, #2, ...), <b>Tier list</b> (S/A/B rows with custom colors). Every list also appears in the <b>Lists</b> tab on the public site.</div>`
   + arr(cfg.lists).map((L,li)=>{
@@ -767,17 +823,20 @@ lists:()=>{
   + btn("+ New list","nl");
 },
 widgets:()=>`<b>Widgets</b>`+arr(cfg.widgets).map((w,wi)=>w.type==="text"?`<div class="mini-card">${F("Title",P("widgets",wi,"title"))}${TA("Text",P("widgets",wi,"text"))}${btn("Delete widget","dw",wi)}</div>`:
-`<div class="mini-card">${F("Gallery title",P("widgets",wi,"title"))}${arr(w.items).map((it,ii)=>`<div class="mini-card">${IM("Image",P("widgets",wi,"items",ii,"image"))}${F("Caption (Name | subtitle)",P("widgets",wi,"items",ii,"caption"))}${chk("Crown",P("widgets",wi,"items",ii,"crown"))}${btn("Remove image","di",wi+","+ii)}</div>`).join("")}<div class="row2">${btn("+ Image","ai",wi)}${btn("Delete widget","dw",wi)}</div></div>`).join("")
+`<div class="mini-card">${F("Gallery title",P("widgets",wi,"title"))}${arr(w.items).map((it,ii)=>`<div class="mini-card">${IM("Image",P("widgets",wi,"items",ii,"image"))}${F("Caption (Name | subtitle)",P("widgets",wi,"items",ii,"caption"))}${chk("Crown",P("widgets",wi,"items",ii,"crown"))}${mvb(P("widgets",wi,"items"),ii)}${btn("Remove image","di",wi+","+ii)}</div>`).join("")}<div class="row2">${btn("+ Image","ai",wi)}${btn("Delete widget","dw",wi)}</div></div>`).join("")
 +`<div class="row2">${btn("+ Gallery","ag")}${btn("+ Text block","at")}</div>
-<b>Setup</b><div class="mini-card">${IM("Setup photo",P("setup","photo"))}${arr(cfg.setup&&cfg.setup.items).map((it,i)=>`<div class="row2">${F("Label",P("setup","items",i,"label"))}${F("Value",P("setup","items",i,"value"))}</div>${btn("Remove","ds",i)}`).join("")}${btn("+ Setup item","as")}</div>
-<b>Custom trophies</b>${arr(cfg.custom_achievements).map((c,i)=>`<div class="mini-card">${F("Title",P("custom_achievements",i,"title"))}${F("Description",P("custom_achievements",i,"desc"))}${IM("Icon",P("custom_achievements",i,"icon"))}${btn("Remove","dt",i)}</div>`).join("")}${btn("+ Trophy","atr")}
-<b>Reviews</b>${arr(cfg.reviews).map((r,i)=>`<div class="mini-card"><label class="fld">Game<select data-p="${P("reviews",i,"game")}">${gAll(r.game)}</select></label><div class="row2">${F("Rating (0-5)",P("reviews",i,"rating"),"number")}${F("Date",P("reviews",i,"date"))}</div>${F("Headline",P("reviews",i,"headline"))}${TA("Review",P("reviews",i,"text"))}${btn("Remove","dr",i)}</div>`).join("")}${btn("+ Review","ar")}`
+<b>Setup</b><div class="mini-card">${IM("Setup photo",P("setup","photo"))}${arr(cfg.setup&&cfg.setup.items).map((it,i)=>`<div class="row2">${F("Label",P("setup","items",i,"label"))}${F("Value",P("setup","items",i,"value"))}</div>${mvb(P("setup","items"),i)}${btn("Remove","ds",i)}`).join("")}${btn("+ Setup item","as")}</div>
+<b>Custom trophies</b>${arr(cfg.custom_achievements).map((c,i)=>`<div class="mini-card">${F("Title",P("custom_achievements",i,"title"))}${F("Description",P("custom_achievements",i,"desc"))}${IM("Icon",P("custom_achievements",i,"icon"))}${mvb(P("custom_achievements"),i)}${btn("Remove","dt",i)}</div>`).join("")}${btn("+ Trophy","atr")}
+<b>Reviews</b>${arr(cfg.reviews).map((r,i)=>`<div class="mini-card"><label class="fld">Game<select data-p="${P("reviews",i,"game")}">${gAll(r.game)}</select></label><div class="row2">${F("Rating (0-5)",P("reviews",i,"rating"),"number")}${F("Date",P("reviews",i,"date"))}</div>${F("Headline",P("reviews",i,"headline"))}${TA("Review",P("reviews",i,"text"))}${mvb(P("reviews"),i)}${btn("Remove","dr",i)}</div>`).join("")}${btn("+ Review","ar")}`
 };
 const nid=()=>"w"+Date.now().toString(36);
 const nLid=()=>"L"+Date.now().toString(36)+Math.random().toString(36).slice(2,6);
 const A={
+mv(a){const[pp,i,d]=a.split("|"),arr=get(cfg,pp),n=+i,m=n+ +d;if(arr&&m>=0&&m<arr.length)[arr[n],arr[m]]=[arr[m],arr[n]]},
 rt(){Object.assign(cfg.theme,DEF.theme||{});pushTheme()},lyreset(){cfg.layout={main:[],side:[],hidden:[]};relayout=true},
-browse(p){openPicker(p)},adel(path){if(!confirm("Delete this file? Anything using it will show a broken image."))return;fetch("/api/asset-delete?name="+encodeURIComponent(path.replace("uploads/","")),{method:"POST"}).then(()=>{ASSETS=null;draw()})},
+browse(p){openPicker(p)},backups(){openBackups()},
+cleanup(){const used=JSON.stringify(cfg),un=(ASSETS||[]).filter(a=>!used.includes(a.path));if(!un.length){alert("No unused files.");return}if(!confirm("Delete "+un.length+" unused file(s)?"))return;
+  Promise.all(un.map(a=>api("/api/asset-delete?name="+encodeURIComponent(a.name),{method:"POST"}))).then(()=>{ASSETS=null;draw()})},adel(path){if(!confirm("Delete this file? Anything using it will show a broken image."))return;api("/api/asset-delete?name="+encodeURIComponent(path.replace("uploads/","")),{method:"POST"}).then(()=>{ASSETS=null;draw()})},
 al(){if(!cfg.profile)cfg.profile={};if(!Array.isArray(cfg.profile.links))cfg.profile.links=[];cfg.profile.links.push({label:"Link",url:"https://"})},dl(i){arr(cfg.profile.links).splice(+i,1)},
 fa(){
   const v=$("#favAdd").value;if(!v)return;
@@ -842,9 +901,9 @@ function draw(){if(!cfg)return;const y=B.scrollTop;
   document.querySelectorAll("#studioTabs button").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
   B.querySelectorAll("[data-p]").forEach(el=>el.oninput=()=>{
     let v=el.type==="checkbox"?el.checked:el.value;
-    if(el.type==="number"||el.type==="range")v=v===""?"":+v;
+    if(el.dataset.im)v=String(v).trim().replace(/^["']+|["']+$/g,"");if(el.type==="number"||el.type==="range")v=v===""?"":+v;
     if(el.dataset.tri)v=v==="true"?true:v==="false"?false:"";
-    pushHist(el.dataset.p);put(cfg,el.dataset.p,v);{const pp=el.dataset.p.split(SEP);if(pp[0]==="theme"&&LIVE.has(pp[1])){pushTheme();queueSave(false)}else queueSave(true)}
+    pushHist(el.dataset.p);put(cfg,el.dataset.p,v);{const w=el.closest(".cfp-wrap");if(w){const im=w.querySelector(".cfp img"),rs=w.querySelectorAll("input[type=range]");if(im&&rs.length>1)im.style.objectPosition=rs[0].value+"% "+rs[1].value+"%"}}{const pp=el.dataset.p.split(SEP);if(pp[0]==="theme"&&LIVE.has(pp[1])){pushTheme();queueSave(false)}else queueSave(true)}
     if(el.type==="range"&&el.nextElementSibling)el.nextElementSibling.textContent=el.value;
     const parts=el.dataset.p.split(SEP);
     if(parts[0]==="lists" && parts[2]==="side"){
@@ -861,11 +920,11 @@ function draw(){if(!cfg)return;const y=B.scrollTop;
   B.querySelectorAll("[data-up]").forEach(el=>el.onchange=()=>{const f=el.files[0];if(f)upload(f,el.dataset.up)});
   B.querySelectorAll(".upl").forEach(box=>{box.ondragover=e=>{e.preventDefault();box.classList.add("drag")};box.ondragleave=()=>box.classList.remove("drag");
     box.ondrop=e=>{e.preventDefault();box.classList.remove("drag");const f=e.dataTransfer.files[0],i=box.querySelector("[data-p]");if(f&&i)upload(f,i.dataset.p)}});
-  fold();cardify();addTools();resetBtns();assetDrop();if(tab==="layout")bindDnD();
+  fold();cardify();addTools();resetBtns();assetDrop();layoutFilter();if(tab==="layout")bindDnD();
   const gs=$("#gsel");if(gs){gs.onchange=()=>{sel=gs.value;draw()};const gf=$("#gf");gf.oninput=()=>{const v=gf.value.toLowerCase();[...gs.options].forEach(o=>o.hidden=!o.text.toLowerCase().includes(v))}}
   B.scrollTop=y;
 }
-const NOHIST=new Set(["browse","adel"]),ADD=new Set(["al","ac","ag","at","atr","ar","nl","ai","atier"]);
+const NOHIST=new Set(["browse","adel","cleanup","backups"]),ADD=new Set(["al","ac","ag","at","atr","ar","nl","ai","atier"]);
 B.onclick=e=>{
   const b=e.target.closest("[data-act]");if(!b)return;
   const act=b.dataset.act,row=b.closest(".lrow"),selEl=row?row.querySelector("select"):null;
@@ -876,7 +935,7 @@ B.onclick=e=>{
   draw();queueSave();
   if(ADD.has(act)){const nw=[...B.querySelectorAll("details.cd")].find(x=>!before.has(x.dataset.k));if(nw){nw.open=true;nw.scrollIntoView({block:"center",behavior:"smooth"})}}
 };
-async function load(){if(cfg)return;const j=await (await fetch("/api/state")).json();
+async function load(){if(cfg)return;const j=await (await api("/api/state")).json();
   cfg=j.config;G=j.games;TT=j.titles;DEF=j.defaults||{};cfg.layout=j.layout||{main:[],side:[],hidden:[]};
   if(!Array.isArray(cfg.widgets))cfg.widgets=[];cfg.widgets.forEach((w,i)=>w.id=w.id||"w"+i);
   if(!Array.isArray(cfg.favorites))cfg.favorites=[];
@@ -893,39 +952,49 @@ function fold(){let det=null;[...B.children].forEach(k=>{if(k.tagName==="B"){con
   det.ontoggle=()=>{det.open?closed.delete(key):closed.add(key);localStorage.setItem("shrineClosed",JSON.stringify([...closed]))};B.replaceChild(det,k)}else if(det)det.appendChild(k)})}
 const LIVE=new Set(["background","card","text","muted","accent","radius","width","scale","border_width","border_color"]);
 const openC=new Set(JSON.parse(localStorage.getItem("shrineOpenCards")||"[]"));
-const undo=[],redo=[];let lastK="",lastT=0,pickPath="";
+const undo=[],redo=[];try{undo.push(...JSON.parse(sessionStorage.getItem("shrineUndo")||"[]"))}catch(e){}
+let lastK="",lastT=0,pickPath="";
 function pushTheme(){try{pv.contentWindow.postMessage({shrineTheme:cfg.theme},"*")}catch(e){}}
-function updUR(){$("#undoBtn").disabled=!undo.length;$("#redoBtn").disabled=!redo.length}
+function updUR(){$("#undoBtn").disabled=!undo.length;$("#redoBtn").disabled=!redo.length;try{sessionStorage.setItem("shrineUndo",JSON.stringify(undo.slice(-30)))}catch(e){}}
 function pushHist(k){const n=Date.now();if(k===lastK&&n-lastT<1500){lastT=n;return}lastK=k;lastT=n;undo.push(JSON.stringify(cfg));if(undo.length>150)undo.shift();redo.length=0;updUR()}
 function doUndo(){if(!undo.length)return;redo.push(JSON.stringify(cfg));cfg=JSON.parse(undo.pop());lastK="";draw();pushTheme();queueSave(true);updUR()}
 function doRedo(){if(!redo.length)return;undo.push(JSON.stringify(cfg));cfg=JSON.parse(redo.pop());lastK="";draw();pushTheme();queueSave(true);updUR()}
 $("#undoBtn").onclick=doUndo;$("#redoBtn").onclick=doRedo;
 addEventListener("keydown",e=>{if(!(e.ctrlKey||e.metaKey))return;const t=e.target,txt=t&&(t.tagName==="TEXTAREA"||(t.tagName==="INPUT"&&/^(text|number|search|url)$/.test(t.type||"text")));
   if(txt)return;const k=e.key.toLowerCase();if(k==="z"&&!e.shiftKey){e.preventDefault();doUndo()}else if(k==="y"||(k==="z"&&e.shiftKey)){e.preventDefault();doRedo()}});
-async function uploadRaw(f){const r=await fetch("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f});return (await r.json()).path}
+async function uploadRaw(f){const r=await api("/api/upload?name="+encodeURIComponent(f.name),{method:"POST",body:f});return (await r.json()).path}
 async function upload(f,path){S.className="studio-status";S.textContent="Uploading...";
   try{const pth=await uploadRaw(f);pushHist("up"+path);put(cfg,path,pth);ASSETS=null;draw();queueSave()}
   catch(err){S.className="studio-status bad";S.textContent="Upload failed: "+err.message}}
-async function loadAssets(){ASSETS=(await (await fetch("/api/assets")).json()).files||[]}
+async function loadAssets(){ASSETS=(await (await api("/api/assets")).json()).files||[]}
+async function openBackups(){$("#ptitle").textContent="Restore a backup";$("#pgrid").className="alist";$("#pmodal").hidden=false;$("#pgrid").innerHTML='<div class="muted">Loading...</div>';
+  const j=await (await api("/api/backups")).json();
+  $("#pgrid").innerHTML=(j.files||[]).map(f=>`<button class="btn bkrow" type="button" data-bk="${E(f.name)}">${new Date(f.mtime*1000).toLocaleString()} \u00b7 ${Math.max(1,Math.round(f.size/1024))} KB</button>`).join("")||'<div class="muted">No backups yet. One is saved automatically every few minutes while you edit.</div>'}
+async function restoreBk(n){if(!confirm("Restore this backup? Your current settings are saved as a backup first."))return;const j=await (await api("/api/restore?name="+encodeURIComponent(n),{method:"POST"})).json();if(j.ok)location.reload();else alert("Restore failed")}
+function updPub(){let pend=false;try{pend=!!localStorage.getItem("shrinePending")}catch(e){}const b=$("#pubBtn");if(b&&!b.disabled){b.textContent="Publish to site"+(pend?" \u25cf":"");b.title=pend?"You have changes that are not on the live site yet":"Everything is published"}}
+addEventListener("keydown",e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==="s"){e.preventDefault();clearTimeout(st);save()}if(e.key==="Escape"){$("#pmodal").hidden=true;$("#modal").hidden=true}});
+function layoutFilter(){const lf=$("#lf");if(lf)lf.oninput=()=>B.querySelectorAll(".chip").forEach(c=>{c.hidden=!c.textContent.toLowerCase().includes(lf.value.toLowerCase())})}
 const assetCard=(a,used,pick)=>{const n=used.split(a.path).length-1,nm=a.name.replace(/^[0-9a-f]{8}_/,""),kb=a.size>1048576?(a.size/1048576).toFixed(1)+" MB":Math.max(1,Math.round(a.size/1024))+" KB";
-  const pr=a.kind==="image"?`<img src="/${E(a.path)}" loading="lazy" alt="">`:a.kind==="video"?`<video src="/${E(a.path)}" muted preload="metadata"></video>`:`<div class="aico">${a.kind==="audio"?"\u266a":"\u25a1"}</div>`;
+  const pr=a.kind==="image"?`<img src="/${E(a.path)}" loading="lazy" decoding="async" alt="">`:a.kind==="video"?`<video src="/${E(a.path)}" muted preload="metadata"></video>`:`<div class="aico">${a.kind==="audio"?"\u266a":"\u25a1"}</div>`;
   return `<div class="asset" data-path="${E(a.path)}" title="${E(nm)}">${pr}<div class="an">${E(nm)}</div><div class="am">${kb} \u00b7 ${n?"used "+n+"\u00d7":"unused"}</div>${pick?"":`<div>${btn("Delete","adel",a.path)}</div>`}</div>`};
-async function openPicker(p){pickPath=p;$("#pmodal").hidden=false;$("#pgrid").innerHTML='<div class="muted">Loading...</div>';if(!ASSETS)await loadAssets();const used=JSON.stringify(cfg);
+async function openPicker(p){pickPath=p;$("#ptitle").textContent="Choose a file";$("#pgrid").className="agrid";$("#pmodal").hidden=false;$("#pgrid").innerHTML='<div class="muted">Loading...</div>';if(!ASSETS)await loadAssets();const used=JSON.stringify(cfg);
   $("#pgrid").innerHTML=ASSETS.map(a=>assetCard(a,used,true)).join("")||'<div class="muted">No uploads yet. Use Upload on the field first.</div>'}
 $("#pclose").onclick=()=>{$("#pmodal").hidden=true};
-$("#pgrid").onclick=e=>{const a=e.target.closest(".asset");if(!a)return;pushHist("pick"+pickPath);put(cfg,pickPath,a.dataset.path);$("#pmodal").hidden=true;draw();queueSave()};
+$("#pgrid").onclick=e=>{const bk=e.target.closest("[data-bk]");if(bk){restoreBk(bk.dataset.bk);return}const a=e.target.closest(".asset");if(!a)return;pushHist("pick"+pickPath);put(cfg,pickPath,a.dataset.path);$("#pmodal").hidden=true;draw();queueSave()};
 function assetDrop(){const run=async files=>{S.textContent="Uploading...";for(const f of files)await uploadRaw(f);ASSETS=null;S.textContent="Uploaded";draw()};
   B.querySelectorAll("[data-multi]").forEach(el=>el.onchange=()=>run([...el.files]));
   B.querySelectorAll(".adrop").forEach(z=>{z.ondragover=e=>{e.preventDefault();z.classList.add("drag")};z.ondragleave=()=>z.classList.remove("drag");z.ondrop=e=>{e.preventDefault();z.classList.remove("drag");run([...e.dataTransfer.files])}})}
-function labelOf(c){const s=c.querySelector("strong");if(s&&s.textContent.trim())return s.textContent.trim();
+const short=v=>{v=String(v||"").trim();if(/^(https?:|data:|[A-Za-z]:[\\/]|\/|uploads\/)/.test(v)){if(v.startsWith("data:"))return "(embedded image)";try{const u=new URL(v,location.href),f=decodeURIComponent(u.pathname.split("/").filter(Boolean).pop()||"");v=f||u.hostname}catch(e){v=v.split(/[\\/]/).pop()}}return v.length>48?v.slice(0,45)+"...":v};
+function labelOf(c){return short(labelOf0(c))}
+function labelOf0(c){const s=c.querySelector("strong");if(s&&s.textContent.trim())return s.textContent.trim();
   const i=c.querySelector('input[data-p][type=text],input[data-p]:not([type])');if(i&&(i.value||i.placeholder))return i.value||i.placeholder;
   const sl=c.querySelector("select[data-p]");if(sl&&sl.value&&sl.selectedOptions[0])return sl.selectedOptions[0].text;return "Item"}
 function cardify(){B.querySelectorAll(".mini-card").forEach((c,n)=>{if(c.dataset.keep)return;const fp=c.querySelector("[data-p]"),key=tab+":"+(fp?fp.dataset.p:n);
   const d=document.createElement("details");d.className="cd";d.dataset.k=key;d.open=openC.has(key)||c.dataset.open==="1";
-  const sm=document.createElement("summary");sm.textContent=labelOf(c);d.appendChild(sm);
+  const sm=document.createElement("summary"),st_=document.createElement("span");st_.className="st";st_.textContent=labelOf(c);sm.appendChild(st_);d.appendChild(sm);
   const body=document.createElement("div");body.className="cdb";while(c.firstChild)body.appendChild(c.firstChild);d.appendChild(body);
   d.ontoggle=()=>{d.open?openC.add(key):openC.delete(key);localStorage.setItem("shrineOpenCards",JSON.stringify([...openC]))};
-  const ti=body.querySelector('input[data-p][type=text],input[data-p]:not([type])');if(ti)ti.addEventListener("input",()=>{sm.textContent=ti.value||ti.placeholder||"Item"});
+  const ti=body.querySelector('input[data-p][type=text],input[data-p]:not([type])');if(ti)ti.addEventListener("input",()=>{st_.textContent=short(ti.value||ti.placeholder||"Item")});
   c.replaceWith(d)})}
 function addTools(){[B,...B.querySelectorAll("details.grp")].forEach(c=>{const cards=[...c.children].filter(x=>x.matches("details.cd"));if(cards.length<4)return;
   const t=document.createElement("div");t.className="ctool";t.innerHTML='<input class="cf" placeholder="Filter '+cards.length+' items..."><button class="btn" type="button" data-x="c">Collapse all</button><button class="btn" type="button" data-x="e">Expand all</button>';
@@ -949,17 +1018,17 @@ function bindDnD(){let drag=null;
 function reloadPreview(){try{const w=pv.contentWindow,y=w.scrollY||0;pv.onload=()=>{try{pv.contentWindow.scrollTo({top:y,behavior:"instant"})}catch(e){}};w.location.reload()}catch(e){pv.src=pv.src}}
 function queueSave(rl=true){dirty=true;if(rl)needReload=true;S.className="studio-status warn";S.textContent="Unsaved...";clearTimeout(st);st=setTimeout(save,700)}
 async function save(){if(saving||!cfg)return;dirty=false;saving=true;S.className="studio-status";S.textContent="Saving...";
-  try{const r=await fetch("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(cfg)}),j=await r.json();
-    if(j.ok){S.textContent="Saved \u2713";if(needReload){needReload=false;reloadPreview()}if(relayout){relayout=false;try{const s2=await (await fetch("/api/state")).json();cfg.layout=s2.layout;TT=s2.titles;draw()}catch(e){}}}else{S.className="studio-status bad";S.textContent="Error: "+(j.error||"unknown")}}
+  try{const r=await api("/api/save",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(cfg)}),j=await r.json();
+    if(j.ok){S.textContent="Saved \u2713 "+new Date().toLocaleTimeString([],{hour:"2-digit",minute:"2-digit"});try{localStorage.setItem("shrinePending","1")}catch(e){}updPub();if(needReload){needReload=false;reloadPreview()}if(relayout){relayout=false;try{const s2=await (await api("/api/state")).json();cfg.layout=s2.layout;TT=s2.titles;draw()}catch(e){}}}else{S.className="studio-status bad";S.textContent="Error: "+(j.error||"unknown")}}
   catch(err){S.className="studio-status bad";S.textContent="Save failed: "+err.message}
   saving=false;if(dirty)queueSave()}
-const showOut=t=>{$("#mout").textContent=t;$("#modal").hidden=false};
+const showOut=t=>{$("#mout").textContent=t;$("#modal").hidden=false;const m=t.match(/Your site:\s*(\S+)/),a=$("#mlink");if(m){a.href=m[1];a.hidden=false}else a.hidden=true};
 $("#mclose").onclick=()=>{$("#modal").hidden=true};
 $("#pubBtn").onclick=async()=>{clearTimeout(st);if(dirty)await save();const b=$("#pubBtn");b.disabled=true;b.textContent="Publishing...";
-  try{const r=await fetch("/api/publish",{method:"POST"}),j=await r.json();showOut((j.ok?"Published!\n\n":"Publish failed.\n\n")+(j.output||""))}catch(err){showOut("Publish failed: "+err.message)}
-  b.disabled=false;b.textContent="Publish to site"};
+  try{const r=await api("/api/publish",{method:"POST"}),j=await r.json();if(j.ok){try{localStorage.removeItem("shrinePending")}catch(e){}updPub()}showOut((j.ok?"Published!\n\n":"Publish failed.\n\n")+(j.output||""))}catch(err){showOut("Publish failed: "+err.message)}
+  b.disabled=false;updPub()};
 $("#rfBtn").onclick=async()=>{const b=$("#rfBtn");b.disabled=true;b.textContent="Refreshing...";
-  try{const r=await fetch("/api/refresh",{method:"POST"}),j=await r.json();if(j.ok){G=j.games;reloadPreview();draw();S.className="studio-status";S.textContent="Lymalink data refreshed \u2713"}else{S.className="studio-status bad";S.textContent="Refresh failed: "+j.error}}
+  try{const r=await api("/api/refresh",{method:"POST"}),j=await r.json();if(j.ok){G=j.games;reloadPreview();draw();S.className="studio-status";S.textContent="Lymalink data refreshed \u2713"}else{S.className="studio-status bad";S.textContent="Refresh failed: "+j.error}}
   catch(err){S.className="studio-status bad";S.textContent="Refresh failed"}b.disabled=false;b.textContent="Refresh Lymalink data"};
 document.querySelectorAll("#dev button").forEach(b=>b.onclick=()=>{document.querySelectorAll("#dev button").forEach(x=>x.classList.toggle("on",x===b));pv.style.width=b.dataset.w});
 window.addEventListener("message",async ev=>{const k=ev.data&&ev.data.shrineEdit;if(k===undefined)return;await load();tab="games";localStorage.setItem("shrineStudioTab",tab);
@@ -967,7 +1036,7 @@ window.addEventListener("message",async ev=>{const k=ev.data&&ev.data.shrineEdit
   else{sel=k;draw()}});
 addEventListener("beforeunload",e=>{if(dirty||saving){e.preventDefault();e.returnValue=""}});
 tab=localStorage.getItem("shrineStudioTab")||"profile";
-load().then(()=>{draw();S.className="studio-status";S.textContent="Ready"}).catch(err=>{S.className="studio-status bad";S.textContent="Could not load: "+err.message});
+load().then(()=>{draw();updUR();updPub();S.className="studio-status";S.textContent="Ready"}).catch(err=>{S.className="studio-status bad";S.textContent="Could not load: "+err.message});
 })();
 </script>
 """
@@ -1020,22 +1089,43 @@ details.cd>summary:hover{background:rgba(255,255,255,.04);border-radius:10px}
 #pmodal{position:fixed;inset:0;background:rgba(0,0,0,.6);display:flex;align-items:center;justify-content:center;z-index:99}
 #pmodal .mbox{background:#10121a;border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:16px;width:min(760px,94vw);max-height:80vh;overflow:auto;display:grid;gap:12px}
 .mh{display:flex;justify-content:space-between;align-items:center}
+.cfp-wrap{display:grid;grid-template-columns:90px 1fr;gap:10px;align-items:center}
+.cfp{aspect-ratio:3/4;background:#000;border-radius:6px;overflow:hidden;border:1px solid rgba(255,255,255,.14);display:flex;align-items:center;justify-content:center}.cfp img{width:100%;height:100%;object-fit:cover}
+.alist{display:grid;gap:8px}.bkrow{text-align:left}
+a.btn{display:inline-block;text-align:center;text-decoration:none;color:#f3f5fa}
+
+.studio-tabs{flex-wrap:wrap;overflow:visible;gap:4px}.studio-tabs button{flex:1 1 auto;text-align:center}
+.studio-body{contain:inline-size}
+.studio-body .fld,.studio-body .mini-card,.studio-body .cdb,.studio-body details{display:grid;grid-template-columns:minmax(0,1fr);min-width:0;max-width:100%}
+.studio-body details.grp,.studio-body details.cd{display:block}
+.studio-body .row2{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.studio-body .upl{display:flex;flex-wrap:nowrap;min-width:0;width:100%}
+.studio-body .upl>input[data-p]{flex:1 1 0;width:0;min-width:0}
+.studio-body input[data-p],.studio-body textarea,.studio-body select{width:100%;max-width:100%;min-width:0}
+.studio-body .upl .thumb,.studio-body .upl .btn{flex:none}
+.tip{background:#161c33;border:1px solid #2c3a6b;border-radius:10px;padding:10px 12px;line-height:1.5}
+.studio-drawer{min-width:0;overflow:hidden}.studio-body{overflow-x:hidden;grid-template-columns:minmax(0,1fr)}.studio-body *{min-width:0}
+details.cd>summary{display:flex}details.cd>summary .st,.chip .ct{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1}
+.fld input,.fld textarea,.fld select{max-width:100%;text-overflow:ellipsis}
+.lay .zwrap{grid-template-columns:minmax(0,1fr) 150px}.chip{min-width:0}
+.studio-top .studio-status{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#mout,.asset .am{word-break:break-all}
 """
 SHELL_HTML = """
 <main id="stage"><div id="bar"><span id="dev"><button type="button" class="on" data-w="100%">Desktop</button> <button type="button" data-w="820px">Tablet</button> <button type="button" data-w="400px">Phone</button></span>
 <span class="grow"></span><button type="button" id="rfBtn">Refresh Lymalink data</button></div>
 <div id="frameWrap"><iframe id="pv" src="/index.html" title="Live preview"></iframe></div></main>
 <aside class="studio-drawer open" id="studioDrawer" aria-label="Shrine Studio">
-  <div class="studio-top"><strong>Shrine Studio</strong><button class="btn" id="undoBtn" type="button" title="Undo (Ctrl+Z)" disabled>&#8630;</button><button class="btn" id="redoBtn" type="button" title="Redo (Ctrl+Y)" disabled>&#8631;</button><span class="studio-status" id="studioStatus">Loading...</span><button class="btn pri" id="pubBtn" type="button">Publish to site</button></div>
+  <div class="studio-top"><strong>Shrine Studio</strong><button class="btn" id="undoBtn" type="button" title="Undo (Ctrl+Z)" disabled>&#8630;</button><button class="btn" id="redoBtn" type="button" title="Redo (Ctrl+Y)" disabled>&#8631;</button><span class="studio-status" id="studioStatus" role="status" aria-live="polite">Loading...</span><button class="btn pri" id="pubBtn" type="button">Publish to site</button></div>
   <div class="studio-tabs" id="studioTabs">
     <button type="button" class="active" data-tab="profile">Profile</button><button type="button" data-tab="theme">Theme</button>
     <button type="button" data-tab="layout">Layout</button><button type="button" data-tab="games">Games</button>
-    <button type="button" data-tab="lists">Lists</button><button type="button" data-tab="widgets">Widgets</button><button type="button" data-tab="assets">Assets</button>
+    <button type="button" data-tab="lists">Lists</button><button type="button" data-tab="widgets">Widgets</button><button type="button" data-tab="assets">Assets</button><button type="button" data-tab="site">Site</button>
   </div>
   <div class="studio-body" id="studioBody"><div class="muted">Loading...</div></div>
 </aside>
-<div id="pmodal" hidden><div class="mbox wide"><div class="mh"><b>Choose a file</b><button class="btn" id="pclose" type="button">Close</button></div><div class="agrid" id="pgrid"></div></div></div>
-<div id="modal" hidden><div class="mbox"><pre id="mout"></pre><button class="btn" id="mclose" type="button">Close</button></div></div>
+<div id="pmodal" hidden><div class="mbox wide"><div class="mh"><b id="ptitle">Choose a file</b><button class="btn" id="pclose" type="button">Close</button></div><div class="agrid" id="pgrid"></div></div></div>
+<div id="modal" hidden><div class="mbox"><pre id="mout"></pre><div class="row2"><a id="mlink" class="btn" target="_blank" rel="noopener" hidden>Open your site</a><button class="btn" id="mclose" type="button">Close</button></div></div></div>
 """
 STUDIO_SHELL = ('<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Shrine Studio</title><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet"><style>'
                 ':root{--bg:#0a0a0b;--text:#f2f2f2;--accent:#7c9cff;--muted:#8a8a90;--line:rgba(255,255,255,.12);--font:Inter,system-ui,-apple-system,Segoe UI,sans-serif}' + CSS + SHELL_CSS
@@ -1052,7 +1142,7 @@ ZOOM_JS = ("<script>(function(){var d=document.documentElement;function f(){var 
            "z=s==='auto'?Math.min(1.75,Math.max(1,innerWidth/(w+160))):(parseFloat(s)||100)/100;d.style.setProperty('--zoom',z.toFixed(3))}f();addEventListener('resize',f)})()</script>")
 
 
-BUILTIN = {"favorites": "Favorite Games", "trophies": "Trophy Showcase", "bio": "Bio", "setup_photo": "Setup Photo",
+BUILTIN = {"activity": "Activity", "favorites": "Favorite Games", "trophies": "Trophy Showcase", "bio": "Bio", "setup_photo": "Setup Photo",
            "recent": "Recent Games", "reviews": "Reviews", "year": "Year Overview", "playing": "Currently Playing",
            "setup_list": "Setup List"}
 CLOCK = '<svg class="ic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>'
@@ -1061,9 +1151,12 @@ CROWN = '<svg class="crown-ic" viewBox="0 0 24 24"><path d="M3 7l4.5 4L12 4l4.5 
 
 SCRIPT = """<script>(()=>{const d=document;d.documentElement.classList.add('js');
 const tabs=[...d.querySelectorAll('[data-t]')],ps=[...d.querySelectorAll('.panel')];
-const show=n=>{try{sessionStorage.setItem('shrineTab',n)}catch(e){};tabs.forEach(t=>t.classList.toggle('on',t.dataset.t===n&&!!t.closest('.tabs')));ps.forEach(p=>p.hidden=p.dataset.p!==n)};
+const show=n=>{try{sessionStorage.setItem('shrineTab',n);window.__shrTab=n;history.replaceState(null,'',n==='profile'?location.pathname+location.search:'#'+n)}catch(e){};tabs.forEach(t=>{const on=t.dataset.t===n&&!!t.closest('.tabs');t.classList.toggle('on',on);if(t.closest('.tabs')){t.setAttribute('aria-selected',on);t.tabIndex=on?0:-1}});ps.forEach(p=>p.hidden=p.dataset.p!==n)};
 tabs.forEach(t=>t.onclick=()=>{show(t.dataset.t);scrollTo({top:0,behavior:'smooth'})});
-try{const sv=sessionStorage.getItem('shrineTab');if(sv&&ps.some(p=>p.dataset.p===sv))show(sv)}catch(e){}
+const tl=d.querySelector('.tabs');if(tl)tl.addEventListener('keydown',e=>{const bs=[...tl.querySelectorAll('[role=tab]')],i=bs.indexOf(d.activeElement);if(i<0)return;let j=-1;
+if(e.key==='ArrowRight')j=(i+1)%bs.length;else if(e.key==='ArrowLeft')j=(i-1+bs.length)%bs.length;else if(e.key==='Home')j=0;else if(e.key==='End')j=bs.length-1;
+if(j>=0){e.preventDefault();bs[j].focus();bs[j].click()}});
+try{const hv=decodeURIComponent(location.hash.slice(1)),sv=ps.some(p=>p.dataset.p===hv)?hv:sessionStorage.getItem('shrineTab');if(sv&&ps.some(p=>p.dataset.p===sv))show(sv)}catch(e){}
 const io=new IntersectionObserver(es=>es.forEach(e=>{if(e.isIntersecting){e.target.classList.add('in');io.unobserve(e.target)}}),{threshold:.05});
 d.querySelectorAll('.rv-on').forEach(el=>io.observe(el));
 d.querySelectorAll('[data-count]').forEach(el=>{const n=+el.dataset.count,t0=performance.now();(function s(t){const p=Math.min(1,(t-t0)/1000);
@@ -1133,7 +1226,7 @@ const achg=document.getElementById('achg');
 const achgrid=document.getElementById('achgrid');
 const escH=s=>String(s??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 function achRow(a){
-  const pic=a.icon?`<img src="${escH(a.icon)}" alt="${escH(a.name)}" loading="lazy">`:'<div class="ai">&#9733;</div>';
+  const pic=a.icon?`<img src="${escH(a.icon)}" alt="${escH(a.name)}" loading="lazy" decoding="async">`:'<div class="ai">&#9733;</div>';
   const dateMeta=a.date?` &middot; ${escH(a.date)}`:'';
   const desc=a.desc?`<div class="muted">${escH(a.desc)}</div>`:'';
   return `<div class="a">${pic}<div><b>${escH(a.name)}</b><div class="muted">${escH(a.game)}${dateMeta}</div>${desc}</div></div>`;
@@ -1213,12 +1306,192 @@ const enhanceSelect=sel=>{
 };
 d.querySelectorAll('.page select').forEach(enhanceSelect);
 
-const q=d.getElementById('q'),s=d.getElementById('srt'),g=d.getElementById('allg');
-if(q){const f=()=>{const v=q.value.toLowerCase(),k=s.value;
-  [...g.children].sort((a,b)=>k==='n'?a.dataset.name.localeCompare(b.dataset.name):k==='c'?b.dataset.c-a.dataset.c:b.dataset.h-a.dataset.h)
-  .forEach(i=>{i.hidden=!i.dataset.name.includes(v);g.appendChild(i)})};
+const q=d.getElementById('q'),s=d.getElementById('srt'),g=d.getElementById('allg'),ch=d.getElementById('gchips');
+if(q&&g){let st='all';const cnt=d.getElementById('gcount'),em=d.getElementById('gempty');
+  const f=()=>{const v=q.value.toLowerCase().trim(),k=s.value;let n=0;
+    [...g.children].sort((a,b)=>k==='n'?a.dataset.name.localeCompare(b.dataset.name):k==='c'?b.dataset.c-a.dataset.c:k==='r'?b.dataset.last-a.dataset.last:k==='a'?b.dataset.ua-a.dataset.ua:b.dataset.h-a.dataset.h)
+    .forEach(i=>{const ok=i.dataset.name.includes(v)&&(st==='all'||i.dataset.st===st);i.hidden=!ok;if(ok)n++;g.appendChild(i)});
+    if(cnt)cnt.textContent=n+' of '+g.children.length;if(em)em.hidden=n>0};
   q.oninput=f;s.onchange=f;
-}})();</script>"""
+  if(ch)ch.addEventListener('click',e=>{const b=e.target.closest('button[data-st]');if(!b)return;st=b.dataset.st;ch.querySelectorAll('button').forEach(x=>x.classList.toggle('on',x===b));f()});
+  f();
+}
+
+/* ---- Game details popup ---- */
+let shrGD={};try{shrGD=JSON.parse(d.getElementById('gameData').textContent)}catch(e){}
+const shrGm=d.createElement('div');shrGm.className='gm';shrGm.hidden=true;shrGm.setAttribute('role','dialog');shrGm.setAttribute('aria-modal','true');shrGm.setAttribute('aria-label','Game details');d.body.appendChild(shrGm);
+let shrLast=null;
+const shrEsc=x=>String(x).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+function openGame(k){const g=shrGD[k];if(!g)return;shrLast=d.activeElement;try{history.replaceState(null,'','#game-'+encodeURIComponent(k))}catch(e){}const pct=g.n?Math.round(100*g.u/g.n):0;
+  const rows=g.a.map(a=>`<div class="ga ${a[2]?'':'lk'}" data-s="${a[2]?'u':'l'}">${a[4]?`<img src="${shrEsc(a[4])}" alt="" loading="lazy" decoding="async" decoding="async">`:`<div class="gi">${a[2]?'&#9733;':'&#128274;'}</div>`}<div><b>${shrEsc(a[0])}</b><div class="muted">${shrEsc(a[1])}${a[3]?' &middot; '+shrEsc(a[3]):''}</div></div></div>`).join('');
+  shrGm.innerHTML=`<div class="gmb"><button class="gmx" type="button" aria-label="Close">&times;</button><div class="gmh">${g.c?`<img src="${shrEsc(g.c)}" alt="">`:''}<div><h3>${shrEsc(g.t)}</h3><div class="muted">${shrEsc(g.h)} played${g.l?' &middot; last played '+shrEsc(g.l):''}${g.p?' &middot; +'+shrEsc(g.p)+' in 30 days':''}</div>${g.n?`<div class="gmp"><i style="width:${pct}%"></i></div><div class="muted">${g.u} / ${g.n} achievements (${pct}%)${g.d?' &middot; 100% complete':''}</div>`:'<div class="muted">No achievements tracked</div>'}</div></div>${g.n?'<div class="gmf"><button class="on" data-f="a" type="button">All</button><button data-f="u" type="button">Unlocked</button><button data-f="l" type="button">Locked</button></div>':''}<div class="gml">${rows}</div></div>`;
+  shrGm.hidden=false;d.documentElement.classList.add('nosc');shrGm.querySelector('.gmx').focus();
+  shrGm.querySelectorAll('.gmf button').forEach(b=>b.onclick=()=>{shrGm.querySelectorAll('.gmf button').forEach(x=>x.classList.toggle('on',x===b));shrGm.querySelectorAll('.ga').forEach(r=>r.hidden=b.dataset.f!=='a'&&r.dataset.s!==b.dataset.f)})}
+function closeGame(){shrGm.hidden=true;try{const t=window.__shrTab;history.replaceState(null,'',t&&t!=='profile'?'#'+t:location.pathname+location.search)}catch(e){}d.documentElement.classList.remove('nosc');if(shrLast){try{shrLast.focus()}catch(e){}}}
+shrGm.addEventListener('click',e=>{if(e.target===shrGm||e.target.closest('.gmx'))closeGame()});
+shrGm.addEventListener('keydown',e=>{if(e.key!=='Tab')return;const f=[...shrGm.querySelectorAll('button')];if(!f.length)return;const a=f[0],z=f[f.length-1];
+  if(e.shiftKey&&d.activeElement===a){e.preventDefault();z.focus()}else if(!e.shiftKey&&d.activeElement===z){e.preventDefault();a.focus()}});
+d.addEventListener('keydown',e=>{if(e.key==='Escape'&&!shrGm.hidden)closeGame();
+  if((e.key==='Enter'||e.key===' ')&&e.target.matches&&e.target.matches('.gw[data-gk]')){e.preventDefault();openGame(e.target.dataset.gk)}});
+d.addEventListener('click',e=>{const w=e.target.closest('.gw[data-gk]');if(w&&!e.target.closest('.edit'))openGame(w.dataset.gk)});
+try{if(location.hash.startsWith('#game-'))openGame(decodeURIComponent(location.hash.slice(6)))}catch(e){}
+})();</script>"""
+
+
+_FAIL = set()
+_FONT_FAIL = [False]
+HISTORY = HERE / "history.json"
+NOSCRIPT = "<noscript><style>.panel[hidden]{display:block!important}.tabs{display:none}</style></noscript>"
+
+
+def fetch_remote(url, download=True):
+    """Download a remote image once into .cache/remote so the site never depends on someone else's server."""
+    d = HERE / ".cache" / "remote"
+    key = hashlib.md5(url.encode()).hexdigest()[:16]
+    hit = next(iter(d.glob(key + ".*")), None) if d.is_dir() else None
+    if hit:
+        return hit
+    if not download or url in _FAIL:
+        return None
+    ext = Path(urllib.parse.urlparse(url).path).suffix.lower()
+    if ext in (".webm", ".mp4", ".mov", ".m4v", ".ogv", ".mp3", ".ogg", ".wav"):
+        return None
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Shrine)"})
+        with urllib.request.urlopen(req, timeout=12) as r:
+            ct = (r.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if not ct.startswith("image/"):
+                raise ValueError("not an image")
+            data = r.read(25 * 1024 * 1024 + 1)
+        if len(data) > 25 * 1024 * 1024:
+            raise ValueError("too large")
+        ext = {"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp",
+               "image/svg+xml": ".svg", "image/avif": ".avif"}.get(ct, ".jpg")
+        d.mkdir(parents=True, exist_ok=True)
+        f = d / (key + ext)
+        f.write_bytes(data)
+        return f
+    except Exception as e:
+        _FAIL.add(url)
+        print(f"  (could not download {url[:70]}: {e}; keeping the link)")
+        return None
+
+
+def self_host_fonts(families, out):
+    """Download Google Fonts once; return @font-face CSS that points at local copies ('' if anything fails)."""
+    if _FONT_FAIL[0]:
+        return ""
+    cd = HERE / ".cache" / "fonts"
+    cd.mkdir(parents=True, exist_ok=True)
+    ua = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+    css_all = ""
+    for fam in families:
+        slug = re.sub(r"[^a-z0-9]+", "-", fam.lower())
+        cf = cd / f"{slug}.css"
+        if not cf.exists():
+            css = None
+            for spec in (":wght@400..800", ":wght@400;500;600;700", ""):
+                try:
+                    u = "https://fonts.googleapis.com/css2?family=" + fam.replace(" ", "+") + spec + "&display=swap"
+                    with urllib.request.urlopen(urllib.request.Request(u, headers=ua), timeout=12) as r:
+                        css = r.read().decode("utf-8")
+                    break
+                except Exception:
+                    continue
+            if css is None:
+                _FONT_FAIL[0] = True
+                return ""
+
+            def grab(m):
+                fn = slug + "-" + hashlib.md5(m.group(1).encode()).hexdigest()[:10] + ".woff2"
+                if not (cd / fn).exists():
+                    with urllib.request.urlopen(urllib.request.Request(m.group(1), headers=ua), timeout=20) as r:
+                        (cd / fn).write_bytes(r.read())
+                return f"url(fonts/{fn})"
+            try:
+                css = re.sub(r"url\((https://fonts\.gstatic\.com/[^)]+)\)", grab, css)
+            except Exception:
+                _FONT_FAIL[0] = True
+                return ""
+            cf.write_text(css, encoding="utf-8")
+        css_all += cf.read_text(encoding="utf-8")
+    used = set(re.findall(r"url\(fonts/([^)]+)\)", css_all))
+    fd = out / "fonts"
+    fd.mkdir(parents=True, exist_ok=True)
+    for fn in used:
+        if not (fd / fn).exists() and (cd / fn).exists():
+            shutil.copy2(cd / fn, fd / fn)
+    for old in fd.iterdir():
+        if old.is_file() and old.name not in used:
+            old.unlink()
+    return css_all
+
+
+def load_history():
+    try:
+        h = json.loads(HISTORY.read_text(encoding="utf-8"))
+        return h if isinstance(h, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def record_snapshot(cfg):
+    """Lymalink only stores totals, so every update saves a snapshot; that is what powers the Activity block."""
+    games = load_games(cfg, force=True)
+    snap = {"t": datetime.now().isoformat(timespec="seconds"), "g": {k: round(g["hours"], 1) for k, g in games.items()},
+            "a": sum(1 for g in games.values() for x in g["ach"] if x["unlocked"])}
+    h = load_history()
+    if h:
+        dh = sum(snap["g"].values()) - sum((h[-1].get("g") or {}).values())
+        da = snap["a"] - (h[-1].get("a") or 0)
+        if dh > 0.05 or da:
+            print(f"Since last update: +{fmt_h(max(dh, 0))} played, {da:+d} achievements")
+        else:
+            print("No new playtime or achievements since the last update.")
+    if h and h[-1].get("g") == snap["g"] and h[-1].get("a") == snap["a"]:
+        return
+    h.append(snap)
+    HISTORY.write_text(json.dumps(h[-500:], separators=(",", ":")), encoding="utf-8")
+
+
+def _days_ago(t):
+    try:
+        return (datetime.now() - datetime.fromisoformat(t)).total_seconds() / 86400
+    except (ValueError, TypeError):
+        return -1
+
+
+def aria_tab(b):
+    key = re.search(r'data-t="(\w+)"', b).group(1)
+    on = 'class="on"' in b
+    return b.replace("<button ", f'<button role="tab" id="tab-{key}" aria-controls="panel-{key}" aria-selected="{"true" if on else "false"}" tabindex="{0 if on else -1}" ', 1)
+
+
+def publish_checks(out):
+    big, warn = [], []
+    for root in (out, HERE / "uploads"):
+        if root.is_dir():
+            for f in root.rglob("*"):
+                if f.is_file():
+                    mb = f.stat().st_size / 1048576
+                    (big if mb >= 95 else warn if mb >= 50 else []).append((f, mb))
+    for f, mb in warn:
+        print(f"WARNING: {f.name} is {mb:.0f} MB. GitHub allows up to 100 MB and big files slow your page down.")
+    if big:
+        for f, mb in big:
+            print(f"ERROR: {f} is {mb:.0f} MB. GitHub rejects files over 100 MB.")
+        sys.exit("Shrink or remove those files (or paste a link to the video instead of uploading it), then run update again.")
+    try:
+        hits = sorted(set(re.findall(r'[A-Za-z]:(?:\\\\|/)Users(?:\\\\|/)[^\\/"]+', CONFIG.read_text(encoding="utf-8"))))
+    except OSError:
+        hits = []
+    for h in hits:
+        print(f"NOTE: profile.json contains a personal path ({h}). Your repo is public, so anyone can read it.")
+    mark = HERE / ".shrine_public_notice"
+    if not mark.exists():
+        print("NOTE: your GitHub repo is public. Besides the website (docs/) it contains profile.json (your settings),\n"
+              "      uploads/ (your uploaded originals) and history.json (your playtime history). Nothing secret by default.")
+        mark.write_text("shown", encoding="utf-8")
 
 
 def wid(cfg, i):
@@ -1245,7 +1518,7 @@ def effective_layout(cfg):
     lay, ws = cfg.get("layout") or {}, cfg["widgets"]
     pick_ = lambda typ, side: [wid(cfg, i) for i, w in enumerate(ws) if w.get("type") == typ and bool(w.get("side")) == side]
     dm = ["favorites"] + pick_("gallery", False) + ["trophies", "bio"] + pick_("text", False) + ["setup_photo", "recent", "reviews"]
-    ds = ["year", "playing", "setup_list"] + pick_("gallery", True) + pick_("text", True)
+    ds = ["year", "activity", "playing", "setup_list"] + pick_("gallery", True) + pick_("text", True)
     known = set(block_titles(cfg))
     mm = [i for i in lay.get("main", []) if i in known]
     ss = [i for i in lay.get("side", []) if i in known]
@@ -1255,10 +1528,13 @@ def effective_layout(cfg):
 
 
 def fmt_h(h):
-    h = float(h or 0)
-    whole = int(h)
-    m = int(round((h - whole) * 60))
-    return f"{whole:,}h {m:02d}m" if m else f"{whole:,}h"
+    """Playtime: exact minutes only under 10h ("3h 24m", "42m"); from 10h up, whole hours ("124h")."""
+    hh, mm = divmod(int(round(float(h or 0) * 60)), 60)
+    if hh >= 10:
+        return f"{hh + (1 if mm >= 30 else 0):,}h"
+    if hh == 0:
+        return f"{mm}m"
+    return f"{hh}h {mm:02d}m" if mm else f"{hh}h"
 
 
 def fmt_n(n):
@@ -1269,7 +1545,7 @@ def fmt_n(n):
 def md(t):
     t = esc(str(t or ""))
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
-    return re.sub(r"(https?://[^\s<]+)", r'<a href="\1">\1</a>', t)
+    return re.sub(r"(https?://[^\s<]+)", r'<a href="\1" rel="noopener noreferrer">\1</a>', t)
 
 
 def _hbar(label, value, maxv, fmt_value):
@@ -1334,13 +1610,19 @@ def build_stats(allg, unlocked, n_ach, tot_h, done_n, tot_a):
 
 def render(cfg, games, out, embed, studio=False):
     cache = {}
+    SI0 = cfg.get("site") or {}
 
     def img(p):
         if not p:
             return ""
         p = str(p)
-        if p.startswith(("http://", "https://", "data:")):
+        if p.startswith("data:"):
             return p
+        if p.startswith(("http://", "https://")):
+            lp = fetch_remote(p, download=not studio) if SI0.get("localize_images", True) else None
+            if not lp:
+                return p
+            p = str(lp)
         f = Path(p)
         f = f if f.is_absolute() else HERE / f
         if not f.is_file():
@@ -1385,9 +1667,14 @@ def render(cfg, games, out, embed, studio=False):
         if body:
             blocks[bid] = (title, body)
 
-    def gcard(g, crown=False, date=False, name=False, attrs=""):
+    def gcard(g, crown=False, date=False, name=False, attrs="", eager=False):
         c = img(g["cover"])
-        pic = f'<img src="{c}" alt="{esc(g["title"])}" loading="lazy">' if c else f'<div class="ph">{esc(g["title"])}</div>'
+        try:
+            pos = (f' style="object-position:{float(g.get("cover_x", 50)):.0f}% {float(g.get("cover_y", 50)):.0f}%"'
+                   if ("cover_x" in g or "cover_y" in g) else "")
+        except (TypeError, ValueError):
+            pos = ""
+        pic = f'<img src="{c}"{pos} alt="{esc(g["title"])}" loading="{"eager" if eager else "lazy"}" decoding="async">' if c else f'<div class="ph">{esc(g["title"])}</div>'
         if g["done"]:
             right = f'<span class="ok">{TROPHY}100%</span>'
         elif g["tot"]:
@@ -1397,7 +1684,7 @@ def render(cfg, games, out, embed, studio=False):
         dt = f'<div class="dt">{esc(fmt_date(g["last"]).split(",")[0])}</div>' if date and g["last"] else ""
         nm = f'<div class="nm">{esc(g["title"])}</div>' if name else ""
         ed = f'<button class="edit" data-key="{esc(g["key"])}" type="button" title="Edit">&#9998;</button>' if studio else ""
-        return (f'<div class="gw" {attrs}>{CROWN if crown else ""}<div class="{"gc crown" if crown else "gc"}">{pic}{ed}'
+        return (f'<div class="gw" data-gk="{esc(g["key"])}" tabindex="0" role="button" aria-label="{esc(g["title"])} details" {attrs}>{CROWN if crown else ""}<div class="{"gc crown" if crown else "gc"}">{pic}{ed}'
                 f'<div class="ov"><span>{CLOCK}{fmt_h(g["hours"])}</span>{right}</div></div>{nm}{dt}</div>')
 
     def gal(i):
@@ -1406,11 +1693,11 @@ def render(cfg, games, out, embed, studio=False):
         cap = f'<div class="cap"><b>{esc(head.strip())}</b><span>{esc(sub.strip())}</span></div>' if head.strip() else ""
         crown = bool(i.get("crown"))
         return (f'<div class="gw">{CROWN if crown else ""}<div class="{"gc sq crown" if crown else "gc sq"}">'
-                f'<img src="{im}" alt="{esc(head.strip())}" loading="lazy">{cap}</div></div>')
+                f'<img src="{im}" alt="{esc(head.strip())}" loading="lazy" decoding="async">{cap}</div></div>')
 
     def arow(n, ic, gt, dt, d, dts=0):
         i = img(ic)
-        inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy">' if i else '<div class="ai">&#9733;</div>'
+        inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy" decoding="async">' if i else '<div class="ai">&#9733;</div>'
         sub = esc(gt) + (" &middot; " + esc(dt) if dt else "")
         return (f'<div class="a">{inner}<div><b>{esc(n)}</b><div class="muted">{sub}</div>'
                 f'{"<div class=muted>" + esc(d) + "</div>" if d else ""}</div></div>')
@@ -1427,9 +1714,9 @@ def render(cfg, games, out, embed, studio=False):
             return f'<div><b data-count="{int(val)}">{int(val)}</b><span>{label}</span></div>'
         return f'<div><b>{fmt_n(val)}</b><span>{label}</span></div>'
 
-    links = "".join(f'<a href="{esc(l["url"])}">{esc(l["label"])}</a>' for l in P["links"])
+    links = "".join(f'<a href="{esc(l["url"])}" rel="noopener noreferrer">{esc(l["label"])}</a>' for l in P["links"])
     av = img(P["avatar"])
-    av_html = (f'<img class="av" src="{av}" alt="{esc(P["name"])}">' if av
+    av_html = (f'<img class="av" src="{av}" fetchpriority="high" alt="{esc(P["name"])}">' if av
                else f'<div class="av ph-av">{esc((P["name"] or "?")[0].upper())}</div>')
     FR = P.get("frame") or {}
     avw_cls = "avw f-%s s-%s" % (esc(str(FR.get("style") or "spin")), esc(str(FR.get("shape") or "circle")))
@@ -1452,7 +1739,7 @@ def render(cfg, games, out, embed, studio=False):
     if favs:
         fav_title = FC.get("title") or st("favorites", "Favorite Games")
         grid_style = f'style="--cols:{fav_cols}"'
-        cards = "".join(gcard(g, crown=(i == crown_idx and crown_idx >= 0)) for i, g in enumerate(favs))
+        cards = "".join(gcard(g, crown=(i == crown_idx and crown_idx >= 0), eager=True) for i, g in enumerate(favs))
         add("favorites", fav_title, f'<div class="g5 pt" {grid_style}>{cards}</div>')
 
     # ---- Trophies ----
@@ -1472,7 +1759,7 @@ def render(cfg, games, out, embed, studio=False):
         cells = ""
         for n, ic, gt in shown:
             i = img(ic)
-            inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy">' if i else "&#9733;"
+            inner = f'<img src="{i}" alt="{esc(n)}" loading="lazy" decoding="async">' if i else "&#9733;"
             cells += f'<div class="tp" data-tt="{esc(n)}" data-ts="{esc(gt)}">{inner}</div>'
         dup = cells + cells
         add("trophies", st("trophies", "Trophy Showcase"),
@@ -1515,6 +1802,30 @@ def render(cfg, games, out, embed, studio=False):
         '<button class="sbtn" data-t="games" type="button">Show games</button>')
 
     # ---- Currently Playing ----
+    hist = [h_ for h_ in load_history() if isinstance(h_, dict) and h_.get("t")]
+    try:
+        if len(hist) >= 2:
+            tot_ = lambda s_: sum((s_.get("g") or {}).values())
+            cur_ = tot_(hist[-1])
+            hl = lambda a, b: f'<div class="hl"><span>{a}</span><b>{b}</b></div>'
+            rows_ = ""
+            for days_, label_ in ((7, "Last 7 days"), (30, "Last 30 days")):
+                ref_ = next((s_ for s_ in reversed(hist) if _days_ago(s_["t"]) >= days_), None)
+                if ref_:
+                    rows_ += hl(label_, "+" + fmt_h(max(0, cur_ - tot_(ref_))))
+            if not rows_:
+                rows_ = hl("Since " + hist[0]["t"][:10], "+" + fmt_h(max(0, cur_ - tot_(hist[0]))))
+            wk = {}
+            for a_, b_ in zip(hist, hist[1:]):
+                d_ = datetime.fromisoformat(b_["t"]).date()
+                k_ = d_ - timedelta(days=d_.weekday())
+                wk[k_] = wk.get(k_, 0) + max(0, tot_(b_) - tot_(a_))
+            wks = sorted(wk)[-12:]
+            mx_ = max((wk[w_] for w_ in wks), default=0) or 1
+            bars_ = "".join(f'<i style="height:{max(4, round(100 * wk[w_] / mx_))}%" title="Week of {w_:%b %d}: +{fmt_h(wk[w_])}"></i>' for w_ in wks)
+            add("activity", "Activity", f'{rows_}<div class="bars">{bars_}</div><div class="muted">Hours per week, from your update history</div>')
+    except (ValueError, KeyError, TypeError):
+        pass
     cp = cfg["currently_playing"]
     g = find(games, cp["game"]) if cp["game"] else None
     if g:
@@ -1561,7 +1872,7 @@ def render(cfg, games, out, embed, studio=False):
                     if not gg:
                         continue
                     c = img(gg["cover"])
-                    pic = (f'<img src="{c}" alt="{esc(gg["title"])}" loading="lazy">'
+                    pic = (f'<img src="{c}" alt="{esc(gg["title"])}" loading="lazy" decoding="async">'
                            if c else f'<div class="ph">{esc(gg["title"])}</div>')
                     tiles += f'<div class="tier-tile" title="{esc(gg["title"])}">{pic}</div>'
                 rows += (f'<div class="tier-row">'
@@ -1614,12 +1925,16 @@ def render(cfg, games, out, embed, studio=False):
             t, body = blocks[key]
             lists_tab_html += f'<section class="rv-on"><h2>{esc(t)}</h2>{body}</section>'
 
+    gst = lambda g: "done" if g["done"] else ("prog" if g["un"] > 0 else "none")
     # ---- Games tab ----
     all_cards = "".join(gcard(g, name=True, attrs=f'data-name="{esc(g["title"].lower())}" data-h="{g["hours"]}" '
-                              f'data-c="{cv(g):.3f}"') for g in allg)
-    games_panel = ('<div class="tools"><input id="q" placeholder="Search games..."><select id="srt">'
-                   '<option value="h">Most played</option><option value="n">Name</option><option value="c">Completion</option>'
-                   f'</select></div><div class="g6" id="allg">{all_cards}</div>')
+                              f'data-c="{cv(g):.3f}" data-last="{int(ts(g["last"]))}" data-ua="{g["un"]}" data-st="{gst(g)}"') for g in allg)
+    games_panel = ('<div class="tools"><input id="q" placeholder="Search games..." aria-label="Search games"><select id="srt" aria-label="Sort games">'
+                   '<option value="h">Most played</option><option value="r">Recently played</option><option value="a">Most achievements</option>'
+                   '<option value="n">Name</option><option value="c">Completion</option></select></div>'
+                   '<div class="fchips" id="gchips"><button class="on" data-st="all" type="button">All</button><button data-st="done" type="button">100%</button>'
+                   '<button data-st="prog" type="button">In progress</button><button data-st="none" type="button">Not started</button><span class="muted" id="gcount"></span></div>'
+                   f'<div class="g6" id="allg">{all_cards}</div><div class="muted" id="gempty" hidden style="padding:30px;text-align:center">No games match.</div>')
 
     # ---- Achievements tab: JSON-backed for grouped rendering ----
     ach_limit = 2000
@@ -1662,9 +1977,9 @@ def render(cfg, games, out, embed, studio=False):
                    '<button data-t="stats" type="button">Stats</button>']
     if lists_tab_html:
         tab_buttons.append(f'<button data-t="lists" type="button">Lists<sup>{len(cfg.get("lists", []))}</sup></button>')
-    tabs = '<nav class="tabs">' + "".join(tab_buttons) + '</nav>'
+    tabs = '<nav class="tabs" role="tablist" aria-label="Profile sections">' + "".join(aria_tab(b) for b in tab_buttons) + '</nav>'
 
-    lists_panel = f'<div class="panel" data-p="lists" hidden>{lists_tab_html}</div>' if lists_tab_html else ""
+    lists_panel = f'<div class="panel" role="tabpanel" id="panel-lists" aria-labelledby="tab-lists" data-p="lists" hidden>{lists_tab_html}</div>' if lists_tab_html else ""
 
     # ---- Wallpaper ----
     wp_raw = T.get("wallpaper") or ""
@@ -1689,6 +2004,16 @@ def render(cfg, games, out, embed, studio=False):
     fam = re.sub(r"[^A-Za-z0-9 \-]", "", str(T.get("font_name") or "")).strip()
     fam_css = f'"{fam}",' if fam else ""
     fam_link = (f'<link href="https://fonts.googleapis.com/css2?family={fam.replace(" ", "+")}:wght@400;500;600;700&display=swap" rel="stylesheet">' if fam else "")
+    font_css = self_host_fonts(["Inter"] + ([fam] if fam else []), out) if (SI0.get("self_host_fonts", True) and not embed) else ""
+    font_tags = (f"<style>{font_css}</style>" if font_css else
+                 '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
+                 '<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">' + fam_link)
+    try:
+        _h = str(T["background"]).lstrip("#")
+        _h = "".join(c * 2 for c in _h) if len(_h) == 3 else _h
+        scheme = "light" if (0.2126 * int(_h[0:2], 16) + 0.7152 * int(_h[2:4], 16) + 0.0722 * int(_h[4:6], 16)) / 255 > 0.55 else "dark"
+    except (ValueError, IndexError, KeyError):
+        scheme = "dark"
     bd = str(T.get("border_color") or "")
     bd_css = f"--bd:{esc(bd)};" if bd else ""
     sh = {"soft": "0 8px 24px rgba(0,0,0,.35)", "glow": "0 0 18px color-mix(in srgb,var(--accent) 38%,transparent)",
@@ -1697,33 +2022,60 @@ def render(cfg, games, out, embed, studio=False):
         bw = max(0, min(8, int(float(T.get("border_width", 1)))))
     except (TypeError, ValueError):
         bw = 1
-    vars_ = (f':root{{--bg:{T["background"]};--card:{T["card"]};--text:{T["text"]};--muted:{T["muted"]};'
+    vars_ = (f':root{{color-scheme:{scheme};--bg:{T["background"]};--card:{T["card"]};--text:{T["text"]};--muted:{T["muted"]};'
              f'--accent:{T["accent"]};--font:{fam_css}"Inter",{T["font"]};--bw:{bw}px;--sh:{sh};{bd_css}--r:{T.get("radius", 4)}px;--w:{T.get("width", 1160)}px;'
              f'--line:color-mix(in srgb,{T["text"]} 14%,transparent);--good:#3ddc84;'
              f'--wp-ov:{overlay_css};--page-bg:{page_bg};'
              + ((f'--wp:url("{wp}");') if wp and not wp_is_video else "") + "}")
 
-    og_img = str(P.get("avatar") or "")
-    og = (f'<meta property="og:title" content="{esc(P["name"])} - gamer profile">'
+    SI = cfg.get("site") or {}
+    lang = re.sub(r"[^A-Za-z\\-]", "", str(SI.get("lang") or "en")) or "en"
+    base = str(SI.get("url") or "").strip().rstrip("/")
+    desc = P["bio"].strip().replace("\\n", " ")[:160] or f"{len(allg)} games, {n_ach:,} achievements, {fmt_n(tot_h)} hours played"
+    og_img = av if av.startswith(("http://", "https://")) else (f"{base}/{av.lstrip('/')}" if (av and base and not av.startswith("data:")) else "")
+    if av:
+        icon_href = av
+    else:
+        svg = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="%s"/>'
+               '<text x="32" y="45" font-size="36" text-anchor="middle" font-family="sans-serif" font-weight="700" fill="%s">%s</text></svg>'
+               % (T["card"], T["accent"], esc((P["name"] or "?")[:1].upper())))
+        icon_href = "data:image/svg+xml," + urllib.parse.quote(svg)
+    og = (f'<meta name="description" content="{esc(desc)}">'
+          f'<meta property="og:type" content="profile"><meta property="og:title" content="{esc(P["name"])} - gamer profile">'
           f'<meta property="og:description" content="{len(allg)} games &middot; {n_ach:,} achievements &middot; {fmt_n(tot_h)} hours">'
-          + (f'<meta property="og:image" content="{esc(og_img)}">' if og_img.startswith("http") else "")
-          + f'<meta name="theme-color" content="{esc(T["background"])}">')
+          + (f'<meta property="og:image" content="{esc(og_img)}">' if og_img else "")
+          + (f'<meta property="og:url" content="{esc(base)}/"><link rel="canonical" href="{esc(base)}/">' if base else "")
+          + ('<meta name="robots" content="noindex,nofollow">' if SI.get("noindex") else "")
+          + f'<meta name="theme-color" content="{esc(T["background"])}"><link rel="icon" href="{esc(icon_href)}">')
+    foot_html = (f'<footer class="foot">Last updated {datetime.now():%b %d, %Y} &middot; Made with Shrine</footer>' if SI.get("footer", True) else "")
+    ov_ = cfg["overrides"]
+    ref30 = next((x_ for x_ in reversed(hist) if _days_ago(x_["t"]) >= 30), None)
+    gd = {}
+    for g_ in allg:
+        acts = [[(x["name"] or "")[:90], (x.get("desc") or "")[:140], 1 if x["unlocked"] else 0,
+                 fmt_date(x.get("time")) if x["unlocked"] else "", img(x.get("icon_path")) if x["unlocked"] else ""] for x in g_["ach"]]
+        pd_ = ""
+        if ref30 and not (ov_.get(g_["key"]) or {}).get("hours") and g_["key"] in (ref30.get("g") or {}):
+            dh = g_["hours"] - ref30["g"][g_["key"]]
+            pd_ = fmt_h(dh) if dh >= 0.2 else ""
+        gd[g_["key"]] = {"t": g_["title"], "h": fmt_h(g_["hours"]), "l": fmt_date(g_["last"]) if g_["last"] else "", "c": img(g_["cover"]),
+                         "u": g_["un"], "n": g_["tot"], "d": bool(g_["done"]), "a": acts, "p": pd_}
+    gd_json = json.dumps(gd, ensure_ascii=False, separators=(",", ":")).replace("<", "\\\\u003c")
     return (
-        f'<!doctype html><html data-scale="{esc(str(T.get("scale", "auto")))}"><head><meta charset="utf-8">'
+        f'<!doctype html><html lang="{lang}" data-scale="{esc(str(T.get("scale", "auto")))}"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
-        '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>'
-        f'<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">{fam_link}'
-        f'<title>{esc(P["name"])} - Shrine</title><style>{vars_}{CSS}</style>{ZOOM_JS}{og}</head>'
+        f'{font_tags}'
+        f'<title>{esc(P["name"])} &middot; Game profile</title><style>{vars_}{CSS}</style>{ZOOM_JS}{og}{NOSCRIPT}</head>'
         f'<body class="{body_class}">{wp_video_html}<div class="page">{hero}{tabs}'
-        f'<div class="panel" data-p="profile"><div class="two{"" if side_html else " one"}"><div>{main_html}</div>'
+        f'<div class="panel" role="tabpanel" id="panel-profile" aria-labelledby="tab-profile" data-p="profile"><div class="two{"" if side_html else " one"}"><div>{main_html}</div>'
         f'{f"<aside>{side_html}</aside>" if side_html else ""}</div></div>'
-        f'<div class="panel" data-p="games" hidden>{games_panel}</div>'
-        f'<div class="panel" data-p="trophies" hidden>{ach_panel}</div>'
-        f'<div class="panel" data-p="stats" hidden>{stats_panel}</div>'
-        f'{lists_panel}'
+        f'<div class="panel" role="tabpanel" id="panel-games" aria-labelledby="tab-games" data-p="games" hidden>{games_panel}</div>'
+        f'<div class="panel" role="tabpanel" id="panel-trophies" aria-labelledby="tab-trophies" data-p="trophies" hidden>{ach_panel}</div>'
+        f'<div class="panel" role="tabpanel" id="panel-stats" aria-labelledby="tab-stats" data-p="stats" hidden>{stats_panel}</div>'
+        f'{lists_panel}{foot_html}'
         f'</div>'
         + (f'<audio controls loop src="{music}"></audio>' if music else "")
-        + SCRIPT + (STUDIO_BRIDGE if studio else "") + "</body></html>"
+        + f'<script type="application/json" id="gameData">{gd_json}</script>' + SCRIPT + (STUDIO_BRIDGE if studio else "") + "</body></html>"
     )
 
 
@@ -1741,6 +2093,16 @@ def build(cfg, embed=False, dest=None, studio=False, out_dir=None):
         out.mkdir(parents=True, exist_ok=True)
         (out / "index.html").write_text(render(cfg, games, out, False, studio=studio), encoding="utf-8")
         (out / ".nojekyll").touch()
+        SI_ = cfg.get("site") or {}
+        rb, cn, dom = out / "robots.txt", out / "CNAME", str(SI_.get("cname") or "").strip()
+        if SI_.get("noindex"):
+            rb.write_text("User-agent: *\nDisallow: /\n", encoding="utf-8")
+        elif rb.exists():
+            rb.unlink()
+        if dom:
+            cn.write_text(dom + "\n", encoding="utf-8")
+        elif cn.exists():
+            cn.unlink()
         ad = out / "assets"
         if ad.is_dir():  # drop images nothing references any more
             for x in ad.iterdir():
@@ -1752,7 +2114,7 @@ def build(cfg, embed=False, dest=None, studio=False, out_dir=None):
 
 def games_summary(cfg):
     games = finalize(cfg, load_games(cfg))
-    return [{"key": g["key"], "title": g["title"], "hours": g["hours"], "done": g["done"]} for g in games.values()]
+    return [{"key": g["key"], "title": g["title"], "hours": g["hours"], "done": g["done"], "cover": g.get("cover", "")} for g in games.values()]
 
 
 def clean(cfg):
@@ -1794,7 +2156,22 @@ def serve_studio():
         def _json(self, code, payload):
             self._send(code, json.dumps(payload))
 
+        def _guard(self, post=False):
+            """Only this page may talk to the Studio: blocks other websites and DNS-rebinding tricks."""
+            port = self.server.server_address[1]
+            if self.headers.get("Host", "") not in (f"localhost:{port}", f"127.0.0.1:{port}"):
+                self.send_error(403, "Bad host")
+                return False
+            if post:
+                org = self.headers.get("Origin")
+                if (org and org not in (f"http://localhost:{port}", f"http://127.0.0.1:{port}")) or self.headers.get("X-Shrine") != "1":
+                    self.send_error(403, "Forbidden")
+                    return False
+            return True
+
         def do_GET(self):
+            if not self._guard():
+                return
             path = urllib.parse.urlparse(self.path).path
             if path in ("/", "/studio"):
                 return self._send(200, STUDIO_SHELL, "text/html; charset=utf-8")
@@ -1803,6 +2180,16 @@ def serve_studio():
                 mm, ss, hid = effective_layout(c)
                 return self._json(200, {"config": c, "games": games_summary(c), "titles": block_titles(c),
                                         "layout": {"main": mm, "side": ss, "hidden": hid}, "defaults": DEFAULT})
+            if path == "/api/img":
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                f = Path(q.get("p", [""])[0]).resolve()
+                roots = [lyma_dir(load_cfg()).resolve(), HERE.resolve()]
+                if f.is_file() and f.suffix.lower() in IMG_EXT and any(r == f or r in f.parents for r in roots):
+                    return self._send(200, f.read_bytes(), mimetypes.guess_type(f.name)[0] or "application/octet-stream")
+                return self.send_error(404)
+            if path == "/api/backups":
+                bs = sorted((HERE / "backups").glob("profile-*.json"), key=lambda f: -f.stat().st_mtime) if (HERE / "backups").is_dir() else []
+                return self._json(200, {"files": [{"name": f.name, "size": f.stat().st_size, "mtime": f.stat().st_mtime} for f in bs]})
             if path == "/api/assets":
                 kinds = {"image": (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".avif", ".bmp"), "video": (".webm", ".mp4", ".mov", ".m4v", ".ogv"),
                          "audio": (".mp3", ".ogg", ".wav", ".m4a", ".flac")}
@@ -1817,6 +2204,8 @@ def serve_studio():
             return super().do_GET()
 
         def do_POST(self):
+            if not self._guard(True):
+                return
             raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             try:
                 if self.path == "/api/save":
@@ -1829,10 +2218,20 @@ def serve_studio():
                     build(c, studio=True, out_dir=PREVIEW)
                     return self._json(200, {"ok": True, "games": games_summary(c)})
                 if self.path == "/api/publish":
-                    r = subprocess.run([sys.executable, str(HERE / "shrine.py"), "update"], cwd=str(HERE), capture_output=True,
+                    r = subprocess.run([sys.executable, str(HERE / "shrine.py"), "update"], cwd=str(HERE), stdin=subprocess.DEVNULL, capture_output=True,
                                        encoding="utf-8", errors="replace", timeout=900,
                                        env={**os.environ, "PYTHONIOENCODING": "utf-8"})
                     return self._json(200, {"ok": r.returncode == 0, "output": (r.stdout + r.stderr).strip()})
+                if self.path.startswith("/api/restore"):
+                    q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                    name = q.get("name", [""])[0]
+                    src = HERE / "backups" / name
+                    if not re.fullmatch(r"profile-\d{8}-\d{6}\.json", name) or not src.is_file():
+                        return self._json(404, {"ok": False, "error": "no such backup"})
+                    shutil.copy2(CONFIG, HERE / "backups" / f"profile-{datetime.now():%Y%m%d-%H%M%S}-before-restore.json")
+                    shutil.copy2(src, CONFIG)
+                    build(load_cfg(), studio=True, out_dir=PREVIEW)
+                    return self._json(200, {"ok": True})
                 if self.path.startswith("/api/asset-delete"):
                     q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
                     f = (up / q.get("name", [""])[0]).resolve()
@@ -1851,10 +2250,19 @@ def serve_studio():
                 return self._json(500, {"ok": False, "error": str(e)})
             self.send_error(404)
 
-    url = "http://localhost:8000/studio"
+    srv = None
+    for port in range(8000, 8011):
+        try:
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", port), H)
+            break
+        except OSError:
+            continue
+    if srv is None:
+        sys.exit("Ports 8000-8010 are all busy. Close the other Shrine window (or whatever is using them) and try again.")
+    url = f"http://localhost:{srv.server_address[1]}/studio"
     print(f"Shrine Studio at {url}  (Ctrl+C to stop)")
     threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    http.server.ThreadingHTTPServer(("127.0.0.1", 8000), H).serve_forever()
+    srv.serve_forever()
 
 
 def git(*args, live=False):
@@ -1879,7 +2287,7 @@ def pages_url():
     return f"https://{user}.github.io/" + ("" if repo.lower() == f"{user}.github.io" else repo + "/")
 
 
-GITIGNORE = "preview/\nsite/\n__pycache__/\n*.bak*\nshrine_export.html\n"
+GITIGNORE = "preview/\nsite/\n__pycache__/\n*.bak*\nshrine_export.html\n.cache/\nbackups/\n.shrine_public_notice\n"
 NO_GIT = ("Git isn't installed (or not on PATH). Install it from https://git-scm.com/download/win, "
           "reopen the terminal, then run this again.")
 NOT_REPO = ("This folder isn't a git repo yet. One-time fix:\n"
@@ -1911,10 +2319,14 @@ def publish(cfg):
         sys.exit(NOT_REPO)
     if git("remote", "get-url", "origin")[0] != 0:
         sys.exit("No GitHub remote is set. Run: python shrine.py setup https://github.com/YOURNAME/YOURREPO.git")
+    record_snapshot(cfg)
     out = build(cfg)
+    publish_checks(out)
     ig = HERE / ".gitignore"
-    if not ig.exists():
-        ig.write_text(GITIGNORE, encoding="utf-8")
+    have = ig.read_text(encoding="utf-8").splitlines() if ig.exists() else []
+    add_ = [l for l in GITIGNORE.splitlines() if l not in have]
+    if add_:
+        ig.write_text("\n".join(have + add_) + "\n", encoding="utf-8")
     git("add", "-A")
     rc, msg = git("commit", "-m", "Update Shrine " + datetime.now().strftime("%Y-%m-%d %H:%M"))
     if rc != 0 and "nothing to commit" not in msg:

@@ -105,9 +105,14 @@
       "title": "Favorite Characters",
       "items": [
         {
-          "image": "https://cdnb.artstation.com/p/assets/images/images/090/043/255/large/igor-sid-malenia.jpg?1752713678",
-          "caption": "Malenia, Blade of Miquella",
+          "image": "https://i.pinimg.com/736x/1d/b1/fb/1db1fbeb74fb6285395e5384e59ffb9f.jpg",
+          "caption": "Joel Miller",
           "crown": true
+        },
+        {
+          "image": "https://cdnb.artstation.com/p/assets/images/images/090/043/255/large/igor-sid-malenia.jpg?1752713678",
+          "caption": "Malenia, Sword of Miquella",
+          "crown": false
         },
         {
           "image": "https://i.imgur.com/Yn7Mz3a.png",
@@ -116,6 +121,17 @@
         }
       ],
       "id": "w0"
+    },
+    {
+      "id": "wmxqkclu4",
+      "type": "gallery",
+      "title": "Favorite Boss Fights",
+      "items": [
+        {
+          "image": "",
+          "caption": ""
+        }
+      ]
     }
   ],
   "reviews": [],
@@ -127,15 +143,26 @@
       "trophies",
       "bio",
       "recent",
-      "reviews"
+      "reviews",
+      "wmxqkclu4"
     ],
     "side": [
       "playing",
       "setup_list",
       "year",
-      "setup_photo"
+      "setup_photo",
+      "activity"
     ],
     "hidden": []
+  },
+  "site": {
+    "url": "https://lucasgerbasi.github.io/achievement/",
+    "cname": "lugerp.profile.com",
+    "lang": "en",
+    "noindex": false,
+    "footer": true,
+    "localize_images": true,
+    "self_host_fonts": true
   },
   "db_mapping": {}
 }

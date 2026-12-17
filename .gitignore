@@ -3,3 +3,6 @@ site/
 __pycache__/
 *.bak*
 shrine_export.html
+.cache/
+backups/
+.shrine_public_notice
