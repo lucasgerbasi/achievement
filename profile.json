@@ -157,7 +157,7 @@
   },
   "site": {
     "url": "https://lucasgerbasi.github.io/achievement/",
-    "cname": "",
+    "cname": "https://lucasgerbasi.github.io/achievement/",
     "lang": "en",
     "noindex": false,
     "footer": true,
