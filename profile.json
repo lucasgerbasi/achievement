@@ -88,6 +88,15 @@
       "cover": "https://cdn2.steamgriddb.com/thumb/79bd2e9fd8400fb610d59e4f0e1019f3.jpg",
       "completed": false,
       "achievements": []
+    },
+    {
+      "title": "Split Fiction",
+      "hours": 17.8,
+      "source": "Standalone",
+      "cover": "https://cdn2.steamgriddb.com/thumb/04d1d8dde8e718c0f82d2d7f0157a572.jpg",
+      "completed": true,
+      "achievements": [],
+      "cover_y": 0
     }
   ],
   "overrides": {
